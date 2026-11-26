@@ -1,5 +1,6 @@
 import hashlib
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import (
     Callable,
     Generic,
@@ -8,6 +9,7 @@ from typing import (
     Protocol,
     Tuple,
     Union,
+    cast,
     runtime_checkable,
 )
 
@@ -21,7 +23,22 @@ from flyte.models import CodeBundle
 P = ParamSpec("P")
 FuncOut = TypeVar("FuncOut")
 
-CacheBehavior = Literal["auto", "override", "disable", "enabled"]
+CacheBehavior = Literal["auto", "override", "disable"]
+
+# Common user-typed aliases mapped to their canonical CacheBehavior. Keeps
+# code like `cache="enable"` or `cache="off"` working instead of crashing
+# with a ValueError that ends up in Sentry as an SDK error.
+_CACHE_BEHAVIOR_ALIASES: dict[str, CacheBehavior] = {
+    "enable": "auto",
+    "enabled": "auto",
+    "on": "auto",
+    "true": "auto",
+    "yes": "auto",
+    "off": "disable",
+    "false": "disable",
+    "no": "disable",
+    "none": "disable",
+}
 
 
 @dataclass
@@ -29,11 +46,11 @@ class VersionParameters(Generic[P, FuncOut]):
     """
     Parameters used for cache version hash generation.
 
-    :param func: The function to generate a version for. This is a required parameter but can be any callable
-    :type func: Callable[P, FuncOut]
-    :param image: The container image to generate a version for. This can be a string representing the
-        image name or an Image object.
-    :type image: Optional[Union[str, Image]]
+    Args:
+        func (Callable[P, FuncOut]): The function to generate a version for. This is a required parameter but can be
+            any callable
+        image (Optional[Union[str, Image]]): The container image to generate a version for. This can be a string
+            representing the image name or an Image object.
     """
 
     func: Callable[P, FuncOut] | None
@@ -43,6 +60,24 @@ class VersionParameters(Generic[P, FuncOut]):
 
 @runtime_checkable
 class CachePolicy(Protocol):
+    """
+    Protocol for custom cache version strategies.
+
+    Implement `get_version(salt, params) -> str` to define how cache versions
+    are computed. The default implementation is `FunctionBodyPolicy`, which
+    hashes the function source code.
+
+    Example custom policy:
+
+    ```python
+    class GitHashPolicy:
+        def get_version(self, salt: str, params: VersionParameters) -> str:
+            import subprocess
+            git_hash = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
+            return hashlib.sha256(f"{salt}{git_hash}".encode()).hexdigest()
+    ```
+    """
+
     def get_version(self, salt: str, params: VersionParameters) -> str: ...
 
 
@@ -51,20 +86,37 @@ class CachePolicy(Protocol):
 class Cache:
     """
     Cache configuration for a task.
-    :param behavior: The behavior of the cache. Can be "auto", "override" or "disable".
-    :param version_override: The version of the cache. If not provided, the version will be
-     generated based on the cache policies
-    :type version_override: Optional[str]
-    :param serialize: Boolean that indicates if identical (ie. same inputs) instances of this task should be executed in
-          serial when caching is enabled. This means that given multiple concurrent executions over identical inputs,
-          only a single instance executes and the rest wait to reuse the cached results.
-    :type serialize: bool
-    :param ignored_inputs: A tuple of input names to ignore when generating the version hash.
-    :type ignored_inputs: Union[Tuple[str, ...], str]
-    :param salt: A salt used in the hash generation.
-    :type salt: str
-    :param policies: A list of cache policies to generate the version hash.
-    :type policies: Optional[Union[List[CachePolicy], CachePolicy]]
+
+    Three cache behaviors are available:
+
+    - `"auto"` — Cache version is computed automatically from cache policies
+      (default: `FunctionBodyPolicy`, which hashes the function source code).
+      Any change to the function body invalidates the cache.
+    - `"override"` — You provide an explicit `version_override` string.
+      Cache is only invalidated when you change the version.
+    - `"disable"` — Caching is disabled; task always re-executes.
+
+    Set via `TaskEnvironment(cache=...)`, `@env.task(cache=...)`, or
+    `task.override(cache=...)`.
+
+    Args:
+        behavior: Cache behavior — `"auto"`, `"override"`, or `"disable"`.
+        version_override: Explicit cache version string. Only used when
+            `behavior="override"`.
+        serialize: If `True`, concurrent executions with identical inputs will
+            be serialized — only one runs and the rest wait for and reuse the cached result.
+            Default `False`.
+        ignored_inputs: Input parameter names to exclude from the cache key.
+            Useful when some inputs (e.g., timestamps) shouldn't affect caching.
+        salt: Additional salt for cache key generation. Use to create separate
+            cache namespaces (e.g., `salt="v2"` to invalidate all existing caches).
+        policies: Cache policies for version generation. Defaults to
+            `[FunctionBodyPolicy()]` when `behavior="auto"`. Provide a custom
+            `CachePolicy` implementation for alternative versioning strategies.
+        max_age: Maximum age of a cached result this task will reuse, as a
+            `timedelta` or an integer number of seconds. `None` uses the platform
+            default, zero disables age-based expiration, and negative values are
+            invalid.
     """
 
     behavior: CacheBehavior
@@ -73,17 +125,37 @@ class Cache:
     ignored_inputs: Union[Tuple[str, ...], str] = field(default_factory=tuple)
     salt: str = ""
     policies: Optional[Union[List[CachePolicy], CachePolicy]] = None
+    max_age: timedelta | int | None = None
 
     def __post_init__(self):
-        if self.behavior not in get_args(CacheBehavior):
-            raise ValueError(f"Invalid cache behavior: {self.behavior}. Must be one of ['auto', 'override', 'disable']")
-        if self.behavior == "disable":
-            return
+        if isinstance(self.max_age, bool) or (
+            self.max_age is not None and not isinstance(self.max_age, (int, timedelta))
+        ):
+            raise TypeError("max_age must be an int (seconds), timedelta, or None")
+        if isinstance(self.max_age, int):
+            self.max_age = timedelta(seconds=self.max_age)
+        if self.max_age is not None and self.max_age < timedelta(0):
+            raise ValueError("max_age must be nonnegative")
 
+        valid = get_args(CacheBehavior)
+        if isinstance(self.behavior, str) and self.behavior not in valid:
+            aliased = _CACHE_BEHAVIOR_ALIASES.get(self.behavior.lower())
+            if aliased is not None:
+                self.behavior = aliased
+        if self.behavior not in valid:
+            raise ValueError(
+                f"Invalid cache behavior: {self.behavior!r}. Must be one of {list(valid)} "
+                f"(aliases accepted: {sorted(_CACHE_BEHAVIOR_ALIASES)})."
+            )
+
+        # Still setup _ignore_inputs when cache is disabled to prevent _ignored_inputs attribute not found error
         if isinstance(self.ignored_inputs, str):
             self._ignored_inputs = (self.ignored_inputs,)
         else:
             self._ignored_inputs = self.ignored_inputs
+
+        if self.behavior == "disable":
+            return
 
         # Normalize policies so that self._policies is always a list
         if self.policies is None:
@@ -122,7 +194,7 @@ class Cache:
         task_hash = ""
         if self.policies is None:
             raise ValueError("Cache policies are not set.")
-        policies = self.policies if isinstance(self.policies, list) else [self.policies]
+        policies = cast(List[CachePolicy], self.policies if isinstance(self.policies, list) else [self.policies])
         for policy in policies:
             try:
                 task_hash += policy.get_version(self.salt, params)

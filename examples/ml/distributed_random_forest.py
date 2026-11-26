@@ -7,13 +7,15 @@
 #    "pyarrow",
 #    "joblib",
 #    "mashumaro",
-#    "flyte>=0.2.0b17",
+#    "flyte",
 # ]
 # ///
 
 
 import asyncio
 import tempfile
+from collections.abc import Coroutine
+from typing import Any
 
 import joblib
 import pandas as pd
@@ -33,7 +35,7 @@ env = flyte.TaskEnvironment(
         __file__,
         name="flyte",
         registry="ghcr.io/flyteorg",
-        arch=("linux/amd64", "linux/arm64"),
+        platform=("linux/amd64", "linux/arm64"),
         python_version=(3, 13),
     ).with_apt_packages("ca-certificates"),
 )
@@ -42,7 +44,7 @@ env = flyte.TaskEnvironment(
 # these constants are tuned such that the entire dataset is too large to fit into
 # a machine with 250Mi of memory, but each partition is small enough to fit into
 # memory.
-N_SAMPLES = 25_000
+N_SAMPLES = 20_000
 N_CLASSES = 2
 N_FEATURES = 10
 N_INFORMATIVE = 5
@@ -152,13 +154,13 @@ async def train_distributed_random_forest(dataset_dir: Dir, n_estimators: int) -
     of trained decision tree models.
     """
 
-    decision_tree_files: list[File] = []
+    decision_tree_coros: list[Coroutine[Any, Any, File]] = []
 
     with flyte.group(f"parallel-training-{n_estimators}-decision-trees"):
         for i in range(n_estimators):
-            decision_tree_files.append(train_decision_tree(dataset_dir, i))
+            decision_tree_coros.append(train_decision_tree(dataset_dir, i))
 
-        decision_tree_files = await asyncio.gather(*decision_tree_files)
+        decision_tree_files = await asyncio.gather(*decision_tree_coros)
 
     decision_trees = await asyncio.gather(*[load_decision_tree(file) for file in decision_tree_files])
 
@@ -178,13 +180,13 @@ async def evaluate_random_forest(
     """Evaluate the random forest one partition of the dataset."""
 
     with random_forest.open_sync() as f:
-        random_forest = joblib.load(f)
+        random_forest_model = joblib.load(f)
 
     data_partition = await get_partition(dataset_dir, dataset_index)
     y = data_partition["target"]
     X = data_partition.drop(columns=["target"])
 
-    predictions = random_forest.predict(X)
+    predictions = random_forest_model.predict(X)
     accuracy = accuracy_score(y, predictions)
     print(f"Accuracy: {accuracy}")
     return accuracy
@@ -204,7 +206,7 @@ async def main(n_estimators: int = 16) -> tuple[File, float]:
 
 
 if __name__ == "__main__":
-    flyte.init_from_config("config.yaml")
+    flyte.init_from_config()
     run = flyte.run(main)
     print(run.url)
 

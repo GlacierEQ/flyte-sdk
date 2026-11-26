@@ -50,6 +50,8 @@ async def run_subprocess(args: List[str], working_dir: pathlib.Path) -> None:
     stdout, stderr = await process.communicate()
     logger.info("Task Invocation Complete ==============")
     if process.returncode != 0:
+        print("STDOUT:\n", stdout.decode())
+        print("STDERR:\n", stderr.decode(), flush=True)
         raise subprocess.CalledProcessError(process.returncode, args, output=stdout, stderr=stderr)
 
 
@@ -90,7 +92,11 @@ async def setup_dry_run(task, tmp_path, pkl=False):
     Helper function to perform a dry run and return task_spec, inputs, code_bundle, and replaced_args.
     """
     result = await flyte.with_runcontext(
-        mode="remote", dry_run=True, copy_bundle_to=tmp_path, interactive_mode=pkl
+        mode="remote",
+        dry_run=True,
+        copy_bundle_to=tmp_path,
+        interactive_mode=pkl,
+        disable_run_cache=True,
     ).run.aio(task, "test")
     task_spec = result.task_spec
     inputs = result.inputs  # type: ignore
@@ -163,7 +169,7 @@ async def test_launch_remote_err(tmp_path):
     working_dir.mkdir(parents=True, exist_ok=True)
     outputs, err = await execute_task(replaced_args, working_dir, tmp_path)
     assert outputs is None
-    await assert_task_error(err, "Hello, world test!")
+    await assert_task_error(err, "ValueError: Hello, world test!")
 
 
 @pytest.mark.asyncio
@@ -185,7 +191,7 @@ async def test_launch_remote_err_interactive(tmp_path):
     working_dir.mkdir(parents=True, exist_ok=True)
     outputs, err = await execute_task(replaced_args, working_dir, tmp_path)
     assert outputs is None
-    await assert_task_error(err, "Hello, world test!")
+    await assert_task_error(err, "ValueError: Hello, world test!")
 
 
 @pytest.mark.asyncio

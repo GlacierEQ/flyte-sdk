@@ -1,26 +1,37 @@
-from typing import Dict, Optional, TypeVar
+from typing import Dict, List, Mapping, Optional, TypeVar
 
-from flyteidl.core import interface_pb2
+from flyteidl2.core import interface_pb2
 
 from flyte.models import NativeInterface
 from flyte.types._type_engine import TypeEngine
 
 T = TypeVar("T")
 
+# The interface sorts inputs by name, so a task's declared input order is kept in its
+# template's config, comma-separated, for callers that bind positional arguments.
+INPUT_ORDER_CONFIG_KEY = "input_order"
+
+
+def declared_input_order(config: Mapping[str, str]) -> Optional[List[str]]:
+    """The task's inputs in the order its signature declares them, if its template recorded it."""
+    order = config.get(INPUT_ORDER_CONFIG_KEY)
+    if order is None:
+        return None
+    return order.split(",") if order else []
+
 
 def transform_variable_map(
     variable_map: Dict[str, type],
-    descriptions: Optional[Dict[str, str]] = None,
-) -> Dict[str, interface_pb2.Variable]:
+) -> List[interface_pb2.VariableEntry]:
     """
-    Given a map of str (names of inputs for instance) to their Python native types, return a map of the name to a
-    Flyte Variable object with that type.
+    Given a map of str (names of inputs for instance) to their Python native types, return a list of
+    VariableEntry objects with that type, sorted by key for consistency.
     """
-    res = {}
-    descriptions = descriptions or {}
+    res = []
     if variable_map:
-        for k, v in variable_map.items():
-            res[k] = transform_type(v, descriptions.get(k, k))
+        # Sort by key to ensure consistent ordering for hashing
+        for k in sorted(variable_map.keys()):
+            res.append(interface_pb2.VariableEntry(key=k, value=transform_type(variable_map[k])))
     return res
 
 
@@ -32,23 +43,17 @@ def transform_native_to_typed_interface(
     """
     if interface is None:
         return None
-    input_descriptions: Dict[str, str] = {}
-    output_descriptions: Dict[str, str] = {}
-    if interface.docstring:
-        # Fill in descriptions from docstring in the future
-        input_descriptions = {}
-        output_descriptions = {}
 
-    inputs_map = transform_variable_map(interface.get_input_types(), input_descriptions)
-    outputs_map = transform_variable_map(interface.outputs, output_descriptions)
+    inputs_list = transform_variable_map(interface.get_input_types())
+    outputs_list = transform_variable_map(interface.outputs)
     return interface_pb2.TypedInterface(
-        inputs=interface_pb2.VariableMap(variables=inputs_map), outputs=interface_pb2.VariableMap(variables=outputs_map)
+        inputs=interface_pb2.VariableMap(variables=inputs_list),
+        outputs=interface_pb2.VariableMap(variables=outputs_list),
     )
 
 
-def transform_type(x: type, description: Optional[str] = None) -> interface_pb2.Variable:
+def transform_type(x: type) -> interface_pb2.Variable:
     # add artifact handling eventually
     return interface_pb2.Variable(
         type=TypeEngine.to_literal_type(x),
-        description=description,
     )

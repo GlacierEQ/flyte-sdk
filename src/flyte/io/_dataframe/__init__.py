@@ -1,23 +1,21 @@
 """
-Flytekit DataFrame
-==========================================================
-.. currentmodule:: flyte.io._dataframe
+Flyte DataFrame.
 
-.. autosummary::
-   :template: custom.rst
-   :toctree: generated/
+Structured-dataset support for `flyte.io`:
 
-    DataFrame
-    DataFrameDecoder
-    DataFrameEncoder
+- `flyte.io.DataFrame` - the dataframe type itself
+- `DataFrameDecoder` - reads a stored dataframe back into a Python object
+- `DataFrameEncoder` - writes a Python dataframe object to storage
 """
 
 import functools
+import typing
 
 from flyte._logging import logger
 from flyte._utils.lazy_module import is_imported
 
 from .dataframe import (
+    PARQUET,
     DataFrame,
     DataFrameDecoder,
     DataFrameEncoder,
@@ -38,62 +36,26 @@ def register_csv_handlers():
 def register_pandas_handlers():
     import pandas as pd
 
-    from flyte.types._renderer import TopFrameRenderer
+    from flyte.types._renderer import Renderable, TopFrameRenderer
 
     from .basic_dfs import PandasToParquetEncodingHandler, ParquetToPandasDecodingHandler
 
     DataFrameTransformerEngine.register(PandasToParquetEncodingHandler(), default_format_for_type=True)
     DataFrameTransformerEngine.register(ParquetToPandasDecodingHandler(), default_format_for_type=True)
-    DataFrameTransformerEngine.register_renderer(pd.DataFrame, TopFrameRenderer())
+    DataFrameTransformerEngine.register_renderer(pd.DataFrame, typing.cast(Renderable, TopFrameRenderer()))
 
 
 @functools.lru_cache(maxsize=None)
 def register_arrow_handlers():
     import pyarrow as pa
 
-    from flyte.types._renderer import ArrowRenderer
+    from flyte.types._renderer import ArrowRenderer, Renderable
 
     from .basic_dfs import ArrowToParquetEncodingHandler, ParquetToArrowDecodingHandler
 
     DataFrameTransformerEngine.register(ArrowToParquetEncodingHandler(), default_format_for_type=True)
     DataFrameTransformerEngine.register(ParquetToArrowDecodingHandler(), default_format_for_type=True)
-    DataFrameTransformerEngine.register_renderer(pa.Table, ArrowRenderer())
-
-
-@functools.lru_cache(maxsize=None)
-def register_bigquery_handlers():
-    try:
-        from .bigquery import (
-            ArrowToBQEncodingHandlers,
-            BQToArrowDecodingHandler,
-            BQToPandasDecodingHandler,
-            PandasToBQEncodingHandlers,
-        )
-
-        DataFrameTransformerEngine.register(PandasToBQEncodingHandlers())
-        DataFrameTransformerEngine.register(BQToPandasDecodingHandler())
-        DataFrameTransformerEngine.register(ArrowToBQEncodingHandlers())
-        DataFrameTransformerEngine.register(BQToArrowDecodingHandler())
-    except ImportError:
-        logger.info(
-            "We won't register bigquery handler for structured dataset because "
-            "we can't find the packages google-cloud-bigquery-storage and google-cloud-bigquery"
-        )
-
-
-@functools.lru_cache(maxsize=None)
-def register_snowflake_handlers():
-    try:
-        from .snowflake import PandasToSnowflakeEncodingHandlers, SnowflakeToPandasDecodingHandler
-
-        DataFrameTransformerEngine.register(SnowflakeToPandasDecodingHandler())
-        DataFrameTransformerEngine.register(PandasToSnowflakeEncodingHandlers())
-
-    except ImportError:
-        logger.info(
-            "We won't register snowflake handler for structured dataset because "
-            "we can't find package snowflake-connector-python"
-        )
+    DataFrameTransformerEngine.register_renderer(pa.Table, typing.cast(Renderable, ArrowRenderer()))
 
 
 def lazy_import_dataframe_handler():
@@ -108,19 +70,10 @@ def lazy_import_dataframe_handler():
             register_arrow_handlers()
         except DuplicateHandlerError:
             logger.debug("Transformer for arrow is already registered.")
-    if is_imported("google.cloud.bigquery"):
-        try:
-            register_bigquery_handlers()
-        except DuplicateHandlerError:
-            logger.debug("Transformer for bigquery is already registered.")
-    if is_imported("snowflake.connector"):
-        try:
-            register_snowflake_handlers()
-        except DuplicateHandlerError:
-            logger.debug("Transformer for snowflake is already registered.")
 
 
 __all__ = [
+    "PARQUET",
     "DataFrame",
     "DataFrameDecoder",
     "DataFrameEncoder",

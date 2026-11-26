@@ -1,23 +1,25 @@
 import hashlib
 import os
+import sys
 import typing
 from typing import Type
 
 import aiofiles
 import cloudpickle
-from flyteidl.core import literals_pb2, types_pb2
+from flyteidl2.core import literals_pb2, types_pb2
 
 import flyte.storage as storage
 
 from ._type_engine import TypeEngine, TypeTransformer
 
 T = typing.TypeVar("T")
+DEFAULT_PICKLE_BYTES_LIMIT = 2**10 * 10  # 10KB
 
 
 class FlytePickle(typing.Generic[T]):
     """
-    This type is only used by flytekit internally. User should not use this type.
-    Any type that flyte can't recognize will become FlytePickle
+    This type is only used by Flyte internally. Users should not use this type.
+    Any type that Flyte can't recognize becomes `FlytePickle`.
     """
 
     @classmethod
@@ -65,6 +67,23 @@ class FlytePickle(typing.Generic[T]):
         return data
 
 
+def _canonical_content_hash(python_val: typing.Any) -> str | None:
+    """
+    Content hash for pickled values whose serialized bytes are not stable across
+    processes. Sets iterate in hash order, which varies with PYTHONHASHSEED, so pickling
+    the same set in two runs produces different bytes — input hashing (action names,
+    cache keys) must use a canonical hash instead. Returns None when no canonical form
+    is available (e.g. unsortable elements); those values remain unstable and are a
+    documented recovery limitation.
+    """
+    if isinstance(python_val, (set, frozenset)):
+        try:
+            return hashlib.md5(cloudpickle.dumps(sorted(python_val))).hexdigest()
+        except Exception:
+            return None
+    return None
+
+
 class FlytePickleTransformer(TypeTransformer[FlytePickle]):
     PYTHON_PICKLE_FORMAT = "PythonPickle"
 
@@ -76,8 +95,13 @@ class FlytePickleTransformer(TypeTransformer[FlytePickle]):
         ...
 
     async def to_python_value(self, lv: literals_pb2.Literal, expected_python_type: Type[T]) -> T:
-        uri = lv.scalar.blob.uri
-        return await FlytePickle.from_pickle(uri)
+        if lv.scalar.blob and lv.scalar.blob.uri:
+            uri = lv.scalar.blob.uri
+            return await FlytePickle.from_pickle(uri)
+        elif lv.scalar.binary and lv.scalar.binary.value:
+            return cloudpickle.loads(lv.scalar.binary.value)
+        else:
+            raise ValueError(f"Cannot convert {lv} to {expected_python_type}")
 
     async def to_literal(
         self,
@@ -92,8 +116,19 @@ class FlytePickleTransformer(TypeTransformer[FlytePickle]):
                 format=self.PYTHON_PICKLE_FORMAT, dimensionality=types_pb2.BlobType.BlobDimensionality.SINGLE
             )
         )
-        remote_path = await FlytePickle.to_pickle(python_val)
-        return literals_pb2.Literal(scalar=literals_pb2.Scalar(blob=literals_pb2.Blob(metadata=meta, uri=remote_path)))
+        if sys.getsizeof(python_val) > DEFAULT_PICKLE_BYTES_LIMIT:
+            remote_path = await FlytePickle.to_pickle(python_val)
+            lit = literals_pb2.Literal(
+                scalar=literals_pb2.Scalar(blob=literals_pb2.Blob(metadata=meta, uri=remote_path))
+            )
+        else:
+            lit = literals_pb2.Literal(
+                scalar=literals_pb2.Scalar(binary=literals_pb2.Binary(value=cloudpickle.dumps(python_val)))
+            )
+        content_hash = _canonical_content_hash(python_val)
+        if content_hash is not None:
+            lit.hash = content_hash
+        return lit
 
     def guess_python_type(self, literal_type: types_pb2.LiteralType) -> typing.Type[FlytePickle[typing.Any]]:
         if (
@@ -102,14 +137,27 @@ class FlytePickleTransformer(TypeTransformer[FlytePickle]):
             and literal_type.blob.format == FlytePickleTransformer.PYTHON_PICKLE_FORMAT
         ):
             return FlytePickle
+        if literal_type.simple == types_pb2.SimpleType.BINARY:
+            return FlytePickle
 
         raise ValueError(f"Transformer {self} cannot reverse {literal_type}")
 
     def get_literal_type(self, t: Type[T]) -> types_pb2.LiteralType:
         lt = types_pb2.LiteralType(
-            blob=types_pb2.BlobType(
-                format=self.PYTHON_PICKLE_FORMAT, dimensionality=types_pb2.BlobType.BlobDimensionality.SINGLE
-            )
+            union_type=types_pb2.UnionType(
+                variants=[
+                    types_pb2.LiteralType(
+                        blob=types_pb2.BlobType(
+                            format=self.PYTHON_PICKLE_FORMAT,
+                            dimensionality=types_pb2.BlobType.BlobDimensionality.SINGLE,
+                        ),
+                        structure=types_pb2.TypeStructure(tag=self.name),
+                    ),
+                    types_pb2.LiteralType(
+                        simple=types_pb2.SimpleType.BINARY, structure=types_pb2.TypeStructure(tag=self.name)
+                    ),
+                ]
+            ),
         )
         lt.metadata = {"python_class_name": str(t)}
         return lt

@@ -4,7 +4,7 @@ import flyte
 
 img = flyte.Image.from_debian_base()
 # assumes you have permission to push to the flyte default registry, if not
-# img = img.clone(registry="ghcr.io/flyteorg", name="flyte")
+# img = img.clone(registry="ghcr.io/flyteorg", name="flyte", extendable=True)
 img = img.with_pip_packages("pandas", "pyarrow")
 
 env = flyte.TaskEnvironment(
@@ -42,9 +42,7 @@ async def main(filter: str = "union") -> list[str]:
 
 
 if __name__ == "__main__":
-    flyte.init_from_config("/Users/ytong/.flyte/config-k3d.yaml")
+    flyte.init_from_config()
 
-    run = flyte.with_runcontext(mode="local").run(main)
-
-    # print(run.url)
-    # run.wait(run)
+    run = flyte.run(main)
+    print(run.url)

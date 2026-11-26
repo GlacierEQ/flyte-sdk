@@ -1,0 +1,86 @@
+"""
+A simple vLLM app example deploying the smallest Qwen3 model.
+
+This example shows how to use the VLLMAppEnvironment to serve a model using vLLM.
+
+Deploy
+------
+
+Deploy this app using the Flyte CLI:
+
+```
+flyte deploy examples/genai/vllm/vllm_app.py vllm_app
+```
+
+Note that `model=flyte.app.RunOutput(run_name="cache_model_env", task_name="main")`
+is used to specify the model to use. It will automatically materialize the correct
+model path from the latest run of the `cache_model_env.main` task.
+
+Usage
+-----
+
+Once deployed, you can interact with the model using the OpenAI-compatible API:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="<your-app-endpoint>/v1",
+    api_key="<your-api-key>",
+)
+
+response = client.chat.completions.create(
+    model="qwen3-0.6b",
+    messages=[
+        {"role": "user", "content": "Hello, how are you?"}
+    ],
+)
+print(response.choices[0].message.content)
+```
+"""
+
+from flyteplugins.vllm import DEFAULT_VLLM_IMAGE, VLLMAppEnvironment
+
+import flyte
+import flyte.app
+
+# Define the vLLM app environment for the smallest Qwen3 model
+vllm_app = VLLMAppEnvironment(
+    name="qwen3-0-6b-vllm",
+    model_hf_path="Qwen/Qwen3-0.6B",
+    model_id="qwen3-0.6b",
+    resources=flyte.Resources(cpu="4", memory="16Gi", gpu="L40s:1", disk="10Gi"),
+    # `image` defaults to DEFAULT_VLLM_IMAGE, which pins a vLLM the plugin's model loader
+    # supports along with a matching flashinfer build. It is named here only to make that
+    # explicit; extend it with `.clone(name=...).with_pip_packages(...)` when an app needs
+    # extra dependencies.
+    image=DEFAULT_VLLM_IMAGE,
+    stream_model=True,  # Stream model directly from blob store to GPU
+    scaling=flyte.app.Scaling(
+        replicas=(0, 1),  # (min_replicas, max_replicas)
+        scaledown_after=300,  # Scale down after 5 minutes of inactivity
+    ),
+    requires_auth=True,
+    extra_args=["--max-model-len 8192"],  # Limit context length for smaller GPU memory
+)
+
+
+if __name__ == "__main__":
+    import flyte.prefetch
+    from flyte.remote import Run
+
+    flyte.init_from_config()
+
+    # prefetch the Qwen3-0.6B model into flyte object store
+    run: Run = flyte.prefetch.hf_model(repo="Qwen/Qwen3-0.6B")
+    run.wait()
+    print(run.url)
+
+    app = flyte.serve(
+        vllm_app.clone_with(
+            name=vllm_app.name,
+            model_path=flyte.app.RunOutput(type="directory", run_name=run.name),
+            model_hf_path=None,
+        )
+    )
+    print(f"Deployed vLLM app: {app.url}")

@@ -4,7 +4,7 @@
 #    "scikit-learn==1.6.1",
 #    "pandas",
 #    "pyarrow",
-#    "flyte>=0.2.0b10",
+#    "flyte",
 # ]
 # ///
 
@@ -20,7 +20,9 @@ import flyte
 worker = flyte.TaskEnvironment(
     "worker",
     image=flyte.Image.from_uv_script(
-        __file__, name="flyte", registry="ghcr.io/flyteorg", arch=("linux/amd64", "linux/arm64")
+        __file__,
+        name="flyte",
+        registry="ghcr.io/flyteorg",
     ).with_apt_packages("ca-certificates"),
 )
 
@@ -44,7 +46,7 @@ async def train(features: list[str], drop: str) -> float:
 
 @worker.task
 async def rfe():  # -> list[dict[str, float]]:
-    x, y = fetch_california_housing(as_frame=True, return_X_y=True)
+    x, _y = fetch_california_housing(as_frame=True, return_X_y=True)
 
     features = list(x.columns)
 
@@ -56,7 +58,7 @@ async def rfe():  # -> list[dict[str, float]]:
 
             values = await asyncio.gather(*(runs[feature] for feature in runs))
             scores = dict(zip(runs.keys(), values))
-            best = max(scores, key=scores.get)
+            best = max(scores, key=lambda feature: scores[feature])
 
             print(f"Iteration {i}: Best feature to drop is '{best}' resulting in a score {scores[best]:.4f}")
 
@@ -68,7 +70,7 @@ async def rfe():  # -> list[dict[str, float]]:
 
 
 if __name__ == "__main__":
-    flyte.init_from_config("../../config.yaml")
+    flyte.init_from_config()
     run = flyte.run(rfe)
     print(run.url)
 

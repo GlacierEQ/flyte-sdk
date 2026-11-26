@@ -2,7 +2,7 @@
 # Flyte Type System
 
 The Flyte type system provides a way to define, transform, and manipulate types in Flyte workflows.
-Since the data flowing through Flyte has to often cross process, container and langauge boundaries, the type system
+Since the data flowing through Flyte has to often cross process, container and language boundaries, the type system
 is designed to be serializable to a universal format that can be understood across different environments. This
 universal format is based on Protocol Buffers. The types are called LiteralTypes and the runtime
 representation of data is called Literals.
@@ -19,6 +19,9 @@ It is always possible to bypass the type system and use the `FlytePickle` type t
  written in python. The Pickled objects cannot be represented in the UI, and may be in-efficient for large datasets.
 """
 
+from flyte._logging import logger
+from flyte._utils.entry_points import entry_points
+
 from ._interface import guess_interface
 from ._pickle import FlytePickle
 from ._renderer import Renderable
@@ -34,3 +37,21 @@ __all__ = [
     "guess_interface",
     "literal_string_repr",
 ]
+
+
+def _load_custom_type_transformers():
+    """Import and register types from `flyte.plugins.types` entry points (at most once)."""
+    if getattr(_load_custom_type_transformers, "_loaded", False):
+        return
+
+    plugins = entry_points(group="flyte.plugins.types")
+    for ep in plugins:
+        try:
+            logger.info(f"Loading type transformer: {ep.name}")
+            loaded = ep.load()
+            if callable(loaded):
+                loaded()
+        except Exception as e:
+            logger.warning(f"Failed to load type transformer {ep.name} with error: {e}")
+
+    _load_custom_type_transformers._loaded = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]

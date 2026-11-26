@@ -10,15 +10,15 @@ from enum import Enum, auto
 from typing import Dict, List
 
 import pytest
-from flyteidl.core import errors_pb2, literals_pb2, types_pb2
-from flyteidl.core.literals_pb2 import (
+from flyteidl2.core import execution_pb2, literals_pb2, types_pb2
+from flyteidl2.core.literals_pb2 import (
     Literal,
     LiteralCollection,
     LiteralMap,
     Primitive,
     Scalar,
 )
-from flyteidl.core.types_pb2 import (
+from flyteidl2.core.types_pb2 import (
     LiteralType,
     SimpleType,
 )
@@ -28,9 +28,8 @@ from pydantic import BaseModel
 from typing_extensions import Annotated
 
 from flyte._context import internal_ctx
-from flyte.io._dataframe import DataFrame, DataFrameTransformerEngine
-from flyte.io._dir import Dir
-from flyte.io._file import File
+from flyte.io import DataFrame, Dir, File
+from flyte.io.extend import DataFrameTransformerEngine
 from flyte.types._pickle import FlytePickle, FlytePickleTransformer
 from flyte.types._type_engine import (
     BoolTransformer,
@@ -43,6 +42,7 @@ from flyte.types._type_engine import (
     ListTransformer,
     LiteralsResolver,
     NoneTransformer,
+    PydanticTransformer,
     SimpleTransformer,
     StrTransformer,
     TimedeltaTransformer,
@@ -51,6 +51,7 @@ from flyte.types._type_engine import (
     TypeTransformerFailedError,
     UnionTransformer,
     _check_and_covert_float,
+    _create_pydantic_model_from_schema,
     convert_mashumaro_json_schema_to_python_class,
     strict_type_hint_matching,
 )
@@ -99,14 +100,15 @@ def test_type_engine():
 def test_named_tuple():
     t = typing.NamedTuple("Outputs", [("x_str", str), ("y_int", int)])
     var_map = TypeEngine.named_tuple_to_variable_map(t)
-    assert var_map.variables["x_str"].type.simple == types_pb2.SimpleType.STRING
-    assert var_map.variables["y_int"].type.simple == types_pb2.SimpleType.INTEGER
+    variables_dict = {entry.key: entry.value for entry in var_map.variables}
+    assert variables_dict["x_str"].type.simple == types_pb2.SimpleType.STRING
+    assert variables_dict["y_int"].type.simple == types_pb2.SimpleType.INTEGER
 
 
 def test_type_resolution():
     assert type(TypeEngine.get_transformer(typing.List[int])) is ListTransformer
     assert type(TypeEngine.get_transformer(typing.List)) is ListTransformer
-    assert type(TypeEngine.get_transformer(list)) is ListTransformer
+    assert type(TypeEngine.get_transformer(list)) is FlytePickleTransformer
 
     assert type(TypeEngine.get_transformer(typing.Dict[str, int])) is DictTransformer
     assert type(TypeEngine.get_transformer(typing.Dict)) is DictTransformer
@@ -158,6 +160,23 @@ async def test_simple_transformer():
     lit = await NoneTransformer.to_literal(val, type(None), LiteralType(simple=SimpleType.NONE))
     pv = await NoneTransformer.to_python_value(lit, type(None))
     assert pv is None
+
+
+@pytest.mark.asyncio
+async def test_float_transformer_coerces_int():
+    """An int passed where a float is declared (e.g. a JSON/LLM integer ``42`` for an
+    ``amount_usd: float`` parameter) is coerced to float instead of being rejected during
+    input conversion. Mirrors the read side, which already accepts an integer literal."""
+    lit = await FloatTransformer.to_literal(42, float, LiteralType(simple=SimpleType.FLOAT))
+    assert lit.scalar.primitive.HasField("float_value")
+    assert lit.scalar.primitive.float_value == pytest.approx(42.0)
+
+
+@pytest.mark.asyncio
+async def test_float_transformer_still_rejects_bool():
+    """``bool`` subclasses ``int`` but must NOT be silently coerced to ``1.0``/``0.0``."""
+    with pytest.raises(TypeTransformerFailedError):
+        await FloatTransformer.to_literal(True, float, LiteralType(simple=SimpleType.FLOAT))
 
 
 # def test_file_formats_getting_literal_type():
@@ -484,25 +503,25 @@ async def test_list_transformer():
 
 @pytest.mark.asyncio
 async def test_protos():
-    pb = errors_pb2.ContainerError(code="code", message="message")
-    lt = TypeEngine.to_literal_type(errors_pb2.ContainerError)
+    pb = execution_pb2.ContainerError(code="code", message="message")
+    lt = TypeEngine.to_literal_type(execution_pb2.ContainerError)
     assert lt.simple == SimpleType.STRUCT
-    assert lt.metadata["pb_type"] == "flyteidl.core.errors_pb2.ContainerError"
+    assert lt.metadata["pb_type"] == "flyteidl2.core.execution_pb2.ContainerError"
 
-    lit = await TypeEngine.to_literal(pb, errors_pb2.ContainerError, lt)
-    new_python_val = await TypeEngine.to_python_value(lit, errors_pb2.ContainerError)
+    lit = await TypeEngine.to_literal(pb, execution_pb2.ContainerError, lt)
+    new_python_val = await TypeEngine.to_python_value(lit, execution_pb2.ContainerError)
     assert new_python_val == pb
 
     # Test error
     l0 = Literal(scalar=Scalar(primitive=Primitive(integer=4)))
     with pytest.raises(AssertionError):
-        await TypeEngine.to_python_value(l0, errors_pb2.ContainerError)
+        await TypeEngine.to_python_value(l0, execution_pb2.ContainerError)
 
-    default_proto = errors_pb2.ContainerError()
-    lit = await TypeEngine.to_literal(default_proto, errors_pb2.ContainerError, lt)
+    default_proto = execution_pb2.ContainerError()
+    lit = await TypeEngine.to_literal(default_proto, execution_pb2.ContainerError, lt)
     assert lit.HasField("scalar")
     assert lit.scalar.HasField("generic")
-    new_python_val = await TypeEngine.to_python_value(lit, errors_pb2.ContainerError)
+    new_python_val = await TypeEngine.to_python_value(lit, execution_pb2.ContainerError)
     assert new_python_val == default_proto
 
 
@@ -541,10 +560,8 @@ def test_guessing_basic():
             dimensionality=types_pb2.BlobType.BlobDimensionality.SINGLE,
         )
     )
-    # TODO: fix it: AssertionError: assert <class 'flyte.io._structured_dataset._structured_dataset.StructuredDataset'>
-    #  is FlytePickle
-    # pt = TypeEngine.guess_python_type(lt)
-    # assert pt is FlytePickle
+    pt = TypeEngine.guess_python_type(lt)
+    assert pt is FlytePickle
 
 
 def test_guessing_containers():
@@ -566,6 +583,32 @@ async def test_zero_floats():
 
     assert await TypeEngine.to_python_value(l0, float) == 0
     assert await TypeEngine.to_python_value(l1, float) == 0
+
+
+def test_dataclass_literal_type_has_structure_tag():
+    @dataclass
+    class InputsWithDefaults:
+        message: str = "hello"
+        font: str = "standard"
+
+    transformer = DataclassTransformer()
+    lt = TypeEngine.to_literal_type(InputsWithDefaults)
+    assert lt.HasField("structure")
+    assert lt.structure.tag == transformer.name
+    guessed = transformer.guess_python_type(lt)
+    from mashumaro.codecs.json import JSONDecoder
+
+    decoded = JSONDecoder(guessed).decode('{"message": "hi"}')
+    assert decoded.message == "hi"
+    assert decoded.font == "standard"
+
+
+def test_dataclass_guess_python_type_rejects_pydantic_tagged_literal():
+    """DataclassTransformer must not claim Pydantic-owned STRUCT literals."""
+    transformer = DataclassTransformer()
+    lt = TypeEngine.to_literal_type(_SimplePydanticModel)
+    with pytest.raises(ValueError):
+        transformer.guess_python_type(lt)
 
 
 def test_dataclass_transformer_with_dataclassjsonmixin():
@@ -619,212 +662,6 @@ def test_dataclass_transformer_with_dataclassjsonmixin():
     assert t.simple == SimpleType.STRUCT
     assert t.metadata is not None
     assert t.metadata == schema
-
-
-# @mock.patch("flytekit.core.data_persistence.FileAccessProvider.async_put_data")
-# def test_dataclass_with_postponed_annotation(mock_put_data):
-#     remote_path = "s3://tmp/file"
-#     mock_put_data.return_value = remote_path
-#
-#     @dataclass
-#     class Data:
-#         a: int
-#         f: "FlyteFile"
-#
-#     ctx = internal_ctx()
-#     tf = DataclassTransformer()
-#     t = tf.get_literal_type(Data)
-#     assert t.simple == SimpleType.STRUCT
-#     with tempfile.TemporaryDirectory() as tmp:
-#         test_file = os.path.join(tmp, "abc.txt")
-#         with open(test_file, "w") as f:
-#             f.write("123")
-#
-#         pv = Data(a=1, f=FlyteFile(test_file, remote_path=remote_path))
-#         lt = tf.to_literal(ctx, pv, Data, t)
-#         msgpack_bytes = lt.scalar.binary.value
-#         dict_obj = msgpack.loads(msgpack_bytes)
-#         assert dict_obj["f"]["path"] == remote_path
-#
-#
-# @mock.patch("flytekit.core.data_persistence.FileAccessProvider.async_put_data")
-# def test_optional_flytefile_in_dataclass(mock_upload_dir):
-#     mock_upload_dir.return_value = True
-#
-#     @dataclass
-#     class A(DataClassJsonMixin):
-#         a: int
-#
-#     @dataclass
-#     class TestFileStruct(DataClassJsonMixin):
-#         a: FlyteFile
-#         b: typing.Optional[FlyteFile]
-#         b_prime: typing.Optional[FlyteFile]
-#         c: typing.Union[FlyteFile, None]
-#         c_prime: typing.Union[None, int, bool, FlyteFile]
-#         d: typing.List[FlyteFile]
-#         e: typing.List[typing.Optional[FlyteFile]]
-#         e_prime: typing.List[typing.Optional[FlyteFile]]
-#         f: typing.Dict[str, FlyteFile]
-#         g: typing.Dict[str, typing.Optional[FlyteFile]]
-#         g_prime: typing.Dict[str, typing.Optional[FlyteFile]]
-#         h: typing.Optional[FlyteFile] = None
-#         h_prime: typing.Optional[FlyteFile] = None
-#         i: typing.Optional[A] = None
-#         i_prime: typing.Optional[A] = field(default_factory=lambda: A(a=99))
-#         j: typing.Union[int, FlyteFile] = 0
-#
-#     remote_path = "s3://tmp/file"
-#     # set the return value to the remote path since that's what put_data does
-#     mock_upload_dir.return_value = remote_path
-#     with tempfile.TemporaryFile() as f:
-#         f.write(b"abc")
-#         f1 = FlyteFile("f1", remote_path=remote_path)
-#         o = TestFileStruct(
-#             a=f1,
-#             b=f1,
-#             b_prime=None,
-#             c=f1,
-#             c_prime=f1,
-#             d=[f1],
-#             e=[f1],
-#             e_prime=[None],
-#             f={"a": f1},
-#             g={"a": f1},
-#             g_prime={"a": None},
-#             h=f1,
-#             i=A(a=42),
-#             j=remote_path,
-#         )
-#
-#         ctx = internal_ctx()
-#         tf = DataclassTransformer()
-#         lt = tf.get_literal_type(TestFileStruct)
-#         lv = tf.to_literal(ctx, o, TestFileStruct, lt)
-#
-#         msgpack_bytes = lv.scalar.binary.value
-#         dict_obj = msgpack.loads(msgpack_bytes)
-#
-#         assert dict_obj["a"]["path"] == remote_path
-#         assert dict_obj["b"]["path"] == remote_path
-#         assert dict_obj["b_prime"] is None
-#         assert dict_obj["c"]["path"] == remote_path
-#         assert dict_obj["c_prime"]["path"] == remote_path
-#         assert dict_obj["d"][0]["path"] == remote_path
-#         assert dict_obj["e"][0]["path"] == remote_path
-#         assert dict_obj["e_prime"][0] is None
-#         assert dict_obj["f"]["a"]["path"] == remote_path
-#         assert dict_obj["g"]["a"]["path"] == remote_path
-#         assert dict_obj["g_prime"]["a"] is None
-#         assert dict_obj["h"]["path"] == remote_path
-#         assert dict_obj["h_prime"] is None
-#         assert dict_obj["i"]["a"] == 42
-#         assert dict_obj["i_prime"]["a"] == 99
-#         assert dict_obj["j"]["path"] == remote_path
-#
-#         ot = tf.to_python_value(ctx, lv=lv, expected_python_type=TestFileStruct)
-#
-#         assert o.a.remote_path == ot.a.remote_source
-#         assert o.b.remote_path == ot.b.remote_source
-#         assert ot.b_prime is None
-#         assert o.c.remote_path == ot.c.remote_source
-#         assert o.c_prime.remote_path == ot.c_prime.remote_source
-#         assert o.d[0].remote_path == ot.d[0].remote_source
-#         assert o.e[0].remote_path == ot.e[0].remote_source
-#         assert o.e_prime == [None]
-#         assert o.f["a"].remote_path == ot.f["a"].remote_source
-#         assert o.g["a"].remote_path == ot.g["a"].remote_source
-#         assert o.g_prime == {"a": None}
-#         assert o.h.remote_path == ot.h.remote_source
-#         assert ot.h_prime is None
-#         assert o.i == ot.i
-#         assert o.i_prime == A(a=99)
-#         assert o.j == FlyteFile(remote_path)
-#
-#
-# @mock.patch("flytekit.core.data_persistence.FileAccessProvider.async_put_data")
-# def test_optional_flytefile_in_dataclassjsonmixin(mock_upload_dir):
-#     @dataclass
-#     class A_optional_flytefile(DataClassJSONMixin):
-#         a: int
-#
-#     @dataclass
-#     class TestFileStruct_optional_flytefile(DataClassJSONMixin):
-#         a: FlyteFile
-#         b: typing.Optional[FlyteFile]
-#         b_prime: typing.Optional[FlyteFile]
-#         c: typing.Union[FlyteFile, None]
-#         d: typing.List[FlyteFile]
-#         e: typing.List[typing.Optional[FlyteFile]]
-#         e_prime: typing.List[typing.Optional[FlyteFile]]
-#         f: typing.Dict[str, FlyteFile]
-#         g: typing.Dict[str, typing.Optional[FlyteFile]]
-#         g_prime: typing.Dict[str, typing.Optional[FlyteFile]]
-#         h: typing.Optional[FlyteFile] = None
-#         h_prime: typing.Optional[FlyteFile] = None
-#         i: typing.Optional[A_optional_flytefile] = None
-#         i_prime: typing.Optional[A_optional_flytefile] = field(default_factory=lambda: A_optional_flytefile(a=99))
-#
-#     remote_path = "s3://tmp/file"
-#     mock_upload_dir.return_value = remote_path
-#
-#     with tempfile.TemporaryFile() as f:
-#         f.write(b"abc")
-#         f1 = FlyteFile("f1", remote_path=remote_path)
-#         o = TestFileStruct_optional_flytefile(
-#             a=f1,
-#             b=f1,
-#             b_prime=None,
-#             c=f1,
-#             d=[f1],
-#             e=[f1],
-#             e_prime=[None],
-#             f={"a": f1},
-#             g={"a": f1},
-#             g_prime={"a": None},
-#             h=f1,
-#             i=A_optional_flytefile(a=42),
-#         )
-#
-#         ctx = internal_ctx()
-#         tf = DataclassTransformer()
-#         lt = tf.get_literal_type(TestFileStruct_optional_flytefile)
-#         lv = tf.to_literal(ctx, o, TestFileStruct_optional_flytefile, lt)
-#
-#         msgpack_bytes = lv.scalar.binary.value
-#         dict_obj = msgpack.loads(msgpack_bytes)
-#
-#         assert dict_obj["a"]["path"] == remote_path
-#         assert dict_obj["b"]["path"] == remote_path
-#         assert dict_obj["b_prime"] is None
-#         assert dict_obj["c"]["path"] == remote_path
-#         assert dict_obj["d"][0]["path"] == remote_path
-#         assert dict_obj["e"][0]["path"] == remote_path
-#         assert dict_obj["e_prime"][0] is None
-#         assert dict_obj["f"]["a"]["path"] == remote_path
-#         assert dict_obj["g"]["a"]["path"] == remote_path
-#         assert dict_obj["g_prime"]["a"] is None
-#         assert dict_obj["h"]["path"] == remote_path
-#         assert dict_obj["h_prime"] is None
-#         assert dict_obj["i"]["a"] == 42
-#         assert dict_obj["i_prime"]["a"] == 99
-#
-#         ot = tf.to_python_value(ctx, lv=lv, expected_python_type=TestFileStruct_optional_flytefile)
-#
-#         assert o.a.remote_path == ot.a.remote_source
-#         assert o.b.remote_path == ot.b.remote_source
-#         assert ot.b_prime is None
-#         assert o.c.remote_path == ot.c.remote_source
-#         assert o.d[0].remote_path == ot.d[0].remote_source
-#         assert o.e[0].remote_path == ot.e[0].remote_source
-#         assert o.e_prime == [None]
-#         assert o.f["a"].remote_path == ot.f["a"].remote_source
-#         assert o.g["a"].remote_path == ot.g["a"].remote_source
-#         assert o.g_prime == {"a": None}
-#         assert o.h.remote_path == ot.h.remote_source
-#         assert ot.h_prime is None
-#         assert o.i == ot.i
-#         assert o.i_prime == A_optional_flytefile(a=99)
 
 
 @pytest.mark.asyncio
@@ -926,57 +763,6 @@ async def test_flyte_directory_in_dataclassjsonmixin():
     assert o == ot2
 
 
-@pytest.mark.skipif("pandas" not in sys.modules, reason="Pandas is not installed.")
-@pytest.mark.asyncio
-async def test_structured_dataset_in_dataclass(ctx_with_test_raw_data_path):
-    import pandas as pd
-    from pandas._testing import assert_frame_equal
-    from pydantic.dataclasses import dataclass as pyd_dataclass
-
-    df = pd.DataFrame({"Name": ["Tom", "Joseph"], "Age": [20, 22]})
-    People = Annotated[DataFrame, "parquet", OrderedDict(Name=str, Age=int)]
-
-    @pyd_dataclass
-    class InnerDatasetStruct:
-        a: DataFrame
-        b: typing.List[Annotated[DataFrame, "parquet"]]
-        c: typing.Dict[str, Annotated[DataFrame, OrderedDict(Name=str, Age=int)]]
-
-    @pyd_dataclass
-    class DatasetStruct:
-        a: People
-        b: InnerDatasetStruct
-
-    sd = DataFrame(val=df, file_format="parquet")
-    o = DatasetStruct(a=sd, b=InnerDatasetStruct(a=sd, b=[sd], c={"hello": sd}))
-
-    tf = DataclassTransformer()
-    lt = tf.get_literal_type(DatasetStruct)
-    lv = await tf.to_literal(o, DatasetStruct, lt)
-    ot = await tf.to_python_value(lv=lv, expected_python_type=DatasetStruct)
-
-    return_df = ot.a.open(pd.DataFrame)
-    return_df = await return_df.all()
-    assert_frame_equal(df, return_df)
-
-    return_df = ot.b.a.open(pd.DataFrame)
-    return_df = await return_df.all()
-    assert_frame_equal(df, return_df)
-
-    return_df = ot.b.b[0].open(pd.DataFrame)
-    return_df = await return_df.all()
-    assert_frame_equal(df, return_df)
-
-    return_df = ot.b.c["hello"].open(pd.DataFrame)
-    return_df = await return_df.all()
-    assert_frame_equal(df, return_df)
-
-    assert "parquet" == ot.a.file_format
-    assert "parquet" == ot.b.a.file_format
-    assert "parquet" == ot.b.b[0].file_format
-    assert "parquet" == ot.b.c["hello"].file_format
-
-
 # Enums should have string values
 class Color(Enum):
     RED = "red"
@@ -1052,15 +838,15 @@ async def test_enum_type():
     t = TypeEngine.to_literal_type(Color)
     assert t is not None
     assert t.HasField("enum_type")
-    assert t.enum_type.values == [c.value for c in Color]
+    assert t.enum_type.values == [c.name for c in Color]
 
     g = TypeEngine.guess_python_type(t)
-    assert [e.value for e in g] == [e.value for e in Color]
+    assert [e.value for e in g] == [e.name for e in Color]
 
     lv = await TypeEngine.to_literal(Color.RED, Color, TypeEngine.to_literal_type(Color))
     assert lv
     assert lv.scalar
-    assert lv.scalar.primitive.string_value == "red"
+    assert lv.scalar.primitive.string_value == "RED"
 
     v = await TypeEngine.to_python_value(lv, Color)
     assert v
@@ -1068,15 +854,15 @@ async def test_enum_type():
 
     v = await TypeEngine.to_python_value(lv, str)
     assert v
-    assert v == "red"
+    assert v == "RED"
 
-    with pytest.raises(ValueError):
+    with pytest.raises(KeyError):
         await TypeEngine.to_python_value(
             Literal(scalar=Scalar(primitive=Primitive(string_value=str(Color.RED)))),
             Color,
         )
 
-    with pytest.raises(ValueError):
+    with pytest.raises(KeyError):
         await TypeEngine.to_python_value(Literal(scalar=Scalar(primitive=Primitive(string_value="bad"))), Color)
 
     with pytest.raises(AssertionError):
@@ -1148,7 +934,7 @@ def test_assert_dataclassjsonmixin_type():
     pv = Bar(x=3)
     with pytest.raises(
         TypeTransformerFailedError,
-        match="Type of Val '<class 'int'>' is not an instance of <class '.*.ArgsAssert'>",
+        match=r"Type of Val '<class 'int'>' is not an instance of <class '.*.ArgsAssert'>",
     ):
         DataclassTransformer().assert_type(gt, pv)
 
@@ -1658,90 +1444,6 @@ async def test_union_from_unambiguous_literal():
 #     assert v == 42
 #
 #
-# @pytest.mark.skipif("pandas" not in sys.modules, reason="Pandas is not installed.")
-# def test_pass_annotated_to_downstream_tasks():
-#     """
-#     Test to confirm that the loaded dataframe is not affected and can be used in @dynamic.
-#     """
-#     import pandas as pd
-#
-#     # pandas dataframe hash function
-#     def hash_pandas_dataframe(df: pd.DataFrame) -> str:
-#         return str(pd.util.hash_pandas_object(df))
-#
-#     @task
-#     def t0(a: int) -> Annotated[int, HashMethod(function=str)]:
-#         return a + 1
-#
-#     @task
-#     def annotated_return_task() -> Annotated[pd.DataFrame, HashMethod(hash_pandas_dataframe)]:
-#         return pd.DataFrame({"column_1": [1, 2, 3]})
-#
-#     @task(cache=True, cache_version="42")
-#     def downstream_t(a: int, df: pd.DataFrame) -> int:
-#         return a + 2 + len(df)
-#
-#     @dynamic
-#     def t1(a: int) -> int:
-#         v = t0(a=a)
-#         df = annotated_return_task()
-#
-#         # We should have a cache miss in the first call to downstream_t
-#         v_1 = downstream_t(a=v, df=df)
-#         downstream_t(a=v, df=df)
-#
-#         return v_1
-#
-#     assert t1(a=3) == 9
-#
-#
-# def test_literal_hash_int_can_be_set():
-#     """
-#     Test to confirm that annotating an integer with `HashMethod` is allowed.
-#     """
-#     ctx = internal_ctx()
-#     lv = TypeEngine.to_literal(
-#         ctx,
-#         42,
-#         Annotated[int, HashMethod(str)],
-#         LiteralType(simple=types_pb2.SimpleType.INTEGER),
-#     )
-#     assert lv.scalar.primitive.integer == 42
-#     assert lv.hash == "42"
-#
-#
-# @pytest.mark.skipif("pandas" not in sys.modules, reason="Pandas is not installed.")
-# def test_literal_hash_to_python_value():
-#     """
-#     Test to confirm that literals can be converted to python values, regardless of the hash value set in the literal.
-#     """
-#     import pandas as pd
-#
-#     from flytekit.types.schema.types_pandas import PandasDataFrameTransformer
-#
-#     ctx = internal_ctx()
-#
-#     def constant_hash(df: pd.DataFrame) -> str:
-#         return "h4Sh"
-#
-#     df = pd.DataFrame(data={"col1": [1, 2], "col2": [3, 4]})
-#     pandas_df_transformer = PandasDataFrameTransformer()
-#     literal_with_hash_set = TypeEngine.to_literal(
-#         ctx,
-#         df,
-#         Annotated[pd.DataFrame, HashMethod(constant_hash)],
-#         pandas_df_transformer.get_literal_type(pd.DataFrame),
-#     )
-#     assert literal_with_hash_set.hash == "h4Sh"
-#     # Confirm that the loaded dataframe is not affected
-#     python_df = TypeEngine.to_python_value(ctx, literal_with_hash_set, pd.DataFrame)
-#     expected_df = pd.DataFrame(data={"col1": [1, 2], "col2": [3, 4]})
-#     assert expected_df.equals(python_df)
-#
-#
-#
-#
-#
 # TestSchema = FlyteSchema[kwtypes(some_str=str)]  # type: ignore
 #
 #
@@ -2126,7 +1828,7 @@ def test_dataclass_encoder_and_decoder_registry():
         return await dynamic_wf()
 
     datum_list = flyte.run(wf)
-    assert len(datum_list.outputs()) == iterations
+    assert len(datum_list.outputs()[0]) == iterations
 
     transformer = TypeEngine.get_transformer(Datum)
     assert transformer._msgpack_encoder.get(Datum)
@@ -2139,6 +1841,89 @@ def test_ListTransformer_get_sub_type():
 
 def test_ListTransformer_get_sub_type_as_none():
     assert ListTransformer.get_sub_type_or_none(type([])) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lv",
+    [
+        Literal(scalar=Scalar(none_type=literals_pb2.Void())),
+        Literal(scalar=Scalar(primitive=Primitive(string_value="hi"))),
+        Literal(scalar=Scalar(primitive=Primitive(integer=5))),
+        Literal(map=LiteralMap(literals={})),
+    ],
+)
+async def test_list_transformer_rejects_non_collection(lv):
+    """ListTransformer must fail on a literal that is not a collection.
+
+    `lv.collection` on a non-collection Literal returns a default-empty sub-message
+    instead of raising, so without an explicit HasField check these literals silently
+    decoded to [] -- which also made every union containing a list variant ambiguous.
+    """
+    with pytest.raises(TypeTransformerFailedError, match="is not a collection"):
+        await TypeEngine.to_python_value(lv, typing.List[str])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "python_type,lv,expected",
+    [
+        (
+            typing.Optional[typing.List[str]],
+            Literal(scalar=Scalar(none_type=literals_pb2.Void())),
+            None,
+        ),
+        (
+            typing.Union[typing.List[str], str],
+            Literal(scalar=Scalar(primitive=Primitive(string_value="hi"))),
+            "hi",
+        ),
+        (
+            typing.Union[typing.List[int], int],
+            Literal(scalar=Scalar(primitive=Primitive(integer=5))),
+            5,
+        ),
+    ],
+)
+async def test_untagged_literal_in_union_with_list(python_type, lv, expected):
+    """An untagged literal must still resolve against a union containing a list variant.
+
+    Regression test for "Ambiguous choice of variant for union type. Both Typed List
+    and none transformers match", hit by trigger inputs that serialized without a
+    union structure tag. ListTransformer used to accept these literals and return [],
+    so it tied with the correct variant and the union was reported as ambiguous.
+    """
+    assert await TypeEngine.to_python_value(lv, python_type) == expected
+
+
+@pytest.mark.asyncio
+async def test_bare_list_uses_pickle_transformer():
+    """A bare `list` (no generics) should fall back to pickle, not raise."""
+    transformer = TypeEngine.get_transformer(list)
+    assert isinstance(transformer, FlytePickleTransformer)
+
+    lt = TypeEngine.to_literal_type(list)
+    assert lt.HasField("union_type")
+
+    val = [1, "hello", {"a": 2}]
+    literal = await TypeEngine.to_literal(val, list, lt)
+    result = await TypeEngine.to_python_value(literal, list)
+    assert result == val
+
+
+@pytest.mark.asyncio
+async def test_bare_dict_round_trips():
+    """A bare `dict` (no generics) should round-trip via DictTransformer's msgpack path."""
+    transformer = TypeEngine.get_transformer(dict)
+    assert isinstance(transformer, DictTransformer)
+
+    lt = TypeEngine.to_literal_type(dict)
+    assert lt.simple == SimpleType.STRUCT
+
+    val = {"a": 1, "b": "hello", "c": [1, 2, 3]}
+    literal = await TypeEngine.to_literal(val, dict, lt)
+    result = await TypeEngine.to_python_value(literal, dict)
+    assert result == val
 
 
 # def test_union_file_directory():
@@ -2221,46 +2006,6 @@ async def test_offloaded_literal_with_inferred_type():
         await TypeEngine.to_python_value(offloaded_literal_missing_uri, str)
 
 
-# def test_offloaded_literal_flytefile(tmp_path):
-#     ctx = internal_ctx()
-#     lt = TypeEngine.to_literal_type(FlyteFile)
-#     to_be_offloaded_lv = TypeEngine.to_literal(ctx, "s3://my-file", FlyteFile, lt)
-#
-#     # Write offloaded_lv as bytes to a temp file
-#     with open(f"{tmp_path}/offloaded_proto.pb", "wb") as f:
-#         f.write(to_be_offloaded_lv.to_flyte_idl().SerializeToString())
-#
-#     literal = Literal(
-#         offloaded_metadata=LiteralOffloadedMetadata(
-#             uri=f"{tmp_path}/offloaded_proto.pb",
-#             inferred_type=lt,
-#         ),
-#     )
-#
-#     loaded_pv = TypeEngine.to_python_value(ctx, literal, FlyteFile)
-#     assert loaded_pv._remote_source == "s3://my-file"
-#
-#
-# def test_offloaded_literal_flytedirectory(tmp_path):
-#     ctx = internal_ctx()
-#     lt = TypeEngine.to_literal_type(FlyteDirectory)
-#     to_be_offloaded_lv = TypeEngine.to_literal(ctx, "s3://my-dir", FlyteDirectory, lt)
-#
-#     # Write offloaded_lv as bytes to a temp file
-#     with open(f"{tmp_path}/offloaded_proto.pb", "wb") as f:
-#         f.write(to_be_offloaded_lv.to_flyte_idl().SerializeToString())
-#
-#     literal = Literal(
-#         offloaded_metadata=LiteralOffloadedMetadata(
-#             uri=f"{tmp_path}/offloaded_proto.pb",
-#             inferred_type=lt,
-#         ),
-#     )
-#
-#     loaded_pv: FlyteDirectory = TypeEngine.to_python_value(ctx, literal, FlyteDirectory)
-#     assert loaded_pv._remote_source == "s3://my-dir"
-
-
 @pytest.mark.asyncio
 async def test_dataclass_none_output_input_deserialization():
     from flyte._task_environment import TaskEnvironment
@@ -2316,34 +2061,6 @@ async def test_dataclass_none_output_input_deserialization():
     none_value_output = await outer_workflow(OuterWorkflowInput(input=0.0))
     none_value_output = none_value_output.nullable_output
     assert none_value_output is None, f"None value was {none_value_output}, not None as expected"
-
-
-#
-#
-# @pytest.mark.serial
-# def test_lazy_import_transformers_concurrently():
-#     # Configure the mocks similar to https://stackoverflow.com/questions/29749193/python-unit-testing-with-two-mock-objects-how-to-verify-call-order
-#     after_import_mock, mock_register = mock.Mock(), mock.Mock()
-#     mock_wrapper = mock.Mock()
-#     mock_wrapper.mock_register = mock_register
-#     mock_wrapper.after_import_mock = after_import_mock
-#
-#     with mock.patch.object(StructuredDatasetTransformerEngine, "register", new=mock_register):
-#         def run():
-#             TypeEngine.lazy_import_transformers()
-#             after_import_mock()
-#
-#         N = 5
-#         with ThreadPoolExecutor(max_workers=N) as executor:
-#             futures = [executor.submit(run) for _ in range(N)]
-#             [f.result() for f in futures]
-#
-#         assert mock_wrapper.mock_calls[-1] == mock.call.after_import_mock()
-#         expected_number_of_register_calls = len(mock_wrapper.mock_calls) - N
-#         assert sum([mock_call[0] == "mock_register" for mock_call in mock_wrapper.mock_calls]) \
-#           == expected_number_of_register_calls
-#         assert all([mock_call[0] == "mock_register" for mock_call in
-#                     mock_wrapper.mock_calls[:int(len(mock_wrapper.mock_calls)/N)-1]])
 
 
 @pytest.mark.asyncio
@@ -2585,7 +2302,7 @@ async def test_structured_dataset_collection(ctx_with_test_raw_data_path):
 
     df = pd.DataFrame({"alcohol": [1.0, 2.0], "malic_acid": [2.0, 3.0]})
 
-    await TypeEngine.to_literal(DataFrame(df), WineType, TypeEngine.to_literal_type(WineType))
+    await TypeEngine.to_literal(DataFrame.from_df(val=df), WineType, TypeEngine.to_literal_type(WineType))
 
     transformer = TypeEngine.get_transformer(WineTypeListList)
     assert isinstance(transformer, ListTransformer)
@@ -2596,11 +2313,11 @@ async def test_structured_dataset_collection(ctx_with_test_raw_data_path):
     assert cols[1].name == "malic_acid"
     assert cols[1].literal_type.simple == SimpleType.FLOAT
 
-    sd = DataFrame(df, format="parquet")
+    sd = DataFrame.from_df(val=df)
     lv = await TypeEngine.to_literal([[sd]], WineTypeListList, lt)
     assert lv is not None
 
-    lv = await TypeEngine.to_literal([[DataFrame(df)]], WineTypeListList, lt)
+    lv = await TypeEngine.to_literal([[DataFrame.from_df(val=df)]], WineTypeListList, lt)
     assert lv is not None
 
 
@@ -2758,3 +2475,556 @@ async def test_union_pydantic():
 
     python_value = await TypeEngine.to_python_value(literal_value, UnionModel)
     assert python_value == model1_instance
+
+
+@pytest.mark.asyncio
+async def test_typeddict_transformer():
+    """Test TypedDict serialization and deserialization."""
+    from typing import TypedDict
+
+    from flyte.types._type_engine import TypedDictTransformer, _is_typed_dict
+
+    # Define a simple TypedDict
+    class PersonInfo(TypedDict):
+        name: str
+        age: int
+        email: str
+
+    # Test _is_typed_dict helper
+    assert _is_typed_dict(PersonInfo) is True
+    assert _is_typed_dict(dict) is False
+    assert _is_typed_dict(int) is False
+
+    # Test that TypeEngine returns TypedDictTransformer for TypedDict
+    transformer = TypeEngine.get_transformer(PersonInfo)
+    assert isinstance(transformer, TypedDictTransformer)
+
+    # Test to_literal_type
+    lt = TypeEngine.to_literal_type(PersonInfo)
+    assert lt.simple == SimpleType.STRUCT
+    assert lt.HasField("metadata")
+
+    # Test to_literal and to_python_value roundtrip
+    person: PersonInfo = {"name": "Alice", "age": 30, "email": "alice@example.com"}
+    literal = await TypeEngine.to_literal(person, PersonInfo, lt)
+    assert literal.HasField("scalar")
+    assert literal.scalar.HasField("binary")
+
+    # Convert back to Python value
+    result = await TypeEngine.to_python_value(literal, PersonInfo)
+    assert result["name"] == "Alice"
+    assert result["age"] == 30
+    assert result["email"] == "alice@example.com"
+
+
+@pytest.mark.asyncio
+async def test_typeddict_nested():
+    """Test TypedDict with nested types."""
+    from dataclasses import dataclass
+    from typing import TypedDict
+
+    @dataclass
+    class Address:
+        street: str
+        city: str
+
+    class Employee(TypedDict):
+        name: str
+        address: Address
+
+    # Test roundtrip with nested dataclass
+    employee: Employee = {
+        "name": "Bob",
+        "address": Address(street="123 Main St", city="NYC"),
+    }
+
+    lt = TypeEngine.to_literal_type(Employee)
+    literal = await TypeEngine.to_literal(employee, Employee, lt)
+    result = await TypeEngine.to_python_value(literal, Employee)
+
+    assert result["name"] == "Bob"
+    # The address comes back as a dataclass-like object
+    assert result["address"].street == "123 Main St"
+    assert result["address"].city == "NYC"
+
+
+@pytest.mark.asyncio
+async def test_typeddict_with_list():
+    """Test TypedDict with List fields."""
+    from typing import List, TypedDict
+
+    class ModelMetrics(TypedDict):
+        accuracy: float
+        scores: List[float]
+
+    metrics: ModelMetrics = {
+        "accuracy": 0.95,
+        "scores": [0.9, 0.92, 0.97],
+    }
+
+    lt = TypeEngine.to_literal_type(ModelMetrics)
+    literal = await TypeEngine.to_literal(metrics, ModelMetrics, lt)
+    result = await TypeEngine.to_python_value(literal, ModelMetrics)
+
+    assert result["accuracy"] == pytest.approx(0.95)
+    assert result["scores"] == pytest.approx([0.9, 0.92, 0.97])
+
+
+# ---------------------------------------------------------------------------
+# PydanticTransformer.guess_python_type tests
+# ---------------------------------------------------------------------------
+
+
+class _SimplePydanticModel(BaseModel):
+    name: str
+    count: int = 10
+    rate: float = 0.5
+    enabled: bool = True
+
+
+class _OptionalFieldModel(BaseModel):
+    value: typing.Optional[int] = None
+    label: typing.Optional[str] = None
+
+
+class _InnerModel(BaseModel):
+    threshold: float = 0.5
+    tags: typing.List[str] = []
+
+
+class _ComplexPydanticModel(BaseModel):
+    name: str
+    inner: _InnerModel = _InnerModel()
+    metadata: typing.Dict[str, int] = {}
+    counts: typing.List[int] = []
+    optional_val: typing.Optional[str] = None
+
+
+def test_pydantic_guess_python_type_with_tag():
+    """PydanticTransformer.guess_python_type should match when structure.tag is set."""
+    transformer = PydanticTransformer()
+    lt = TypeEngine.to_literal_type(typing.Optional[_SimplePydanticModel])
+    # The union type has two variants; the non-None variant carries the tag.
+    for variant in lt.union_type.variants:
+        if variant.HasField("structure") and variant.structure.tag == "Pydantic Transformer":
+            guessed = transformer.guess_python_type(variant)
+            assert issubclass(guessed, BaseModel)
+            assert guessed.__name__ == "_SimplePydanticModel"
+            return
+    pytest.fail("No variant with Pydantic Transformer tag found")
+
+
+def test_pydantic_guess_python_type_with_structure_tag():
+    """Standalone Pydantic literal types carry the transformer tag for remote type guessing."""
+    transformer = PydanticTransformer()
+    lt = TypeEngine.to_literal_type(_SimplePydanticModel)
+    assert lt.HasField("structure")
+    assert lt.structure.tag == transformer.name
+    guessed = transformer.guess_python_type(lt)
+    assert issubclass(guessed, BaseModel)
+    assert guessed.__name__ == "_SimplePydanticModel"
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_roundtrip_via_guessed_type():
+    """Full roundtrip: serialize Optional[PydanticModel], guess type, deserialize."""
+    cfg = _SimplePydanticModel(name="test", count=42, rate=3.14, enabled=False)
+    optional_type = typing.Optional[_SimplePydanticModel]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+
+    assert result.name == "test"
+    assert result.count == 42
+    assert result.rate == pytest.approx(3.14)
+    assert result.enabled is False
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_none_roundtrip():
+    """Optional[PydanticModel] with None value should roundtrip correctly."""
+    optional_type = typing.Optional[_SimplePydanticModel]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(None, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_with_optional_fields():
+    """Optional fields inside a Pydantic model should deserialize correctly."""
+    cfg = _OptionalFieldModel(value=99, label=None)
+    optional_type = typing.Optional[_OptionalFieldModel]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+
+    assert result.value == 99
+    assert result.label is None
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_complex_model():
+    """Complex model with nested objects, lists, dicts should roundtrip."""
+    cfg = _ComplexPydanticModel(
+        name="complex",
+        inner=_InnerModel(threshold=0.9, tags=["a", "b"]),
+        metadata={"x": 1, "y": 2},
+        counts=[10, 20, 30],
+        optional_val="hello",
+    )
+    optional_type = typing.Optional[_ComplexPydanticModel]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+
+    assert result.name == "complex"
+    assert result.counts == [10, 20, 30]
+    assert result.metadata == {"x": 1, "y": 2}
+    assert result.optional_val == "hello"
+    # Nested model comes back as a dict or model depending on schema resolution
+    inner = result.inner
+    if isinstance(inner, dict):
+        assert inner["threshold"] == pytest.approx(0.9)
+        assert inner["tags"] == ["a", "b"]
+    else:
+        assert inner.threshold == pytest.approx(0.9)
+        assert inner.tags == ["a", "b"]
+
+
+def test_create_pydantic_model_from_schema_basic():
+    """_create_pydantic_model_from_schema should produce a BaseModel with correct fields."""
+    schema = {
+        "title": "MyModel",
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "count": {"type": "integer", "default": 5},
+            "rate": {"type": "number", "default": 1.0},
+            "flag": {"type": "boolean", "default": True},
+        },
+    }
+    model_cls = _create_pydantic_model_from_schema(schema)
+    assert issubclass(model_cls, BaseModel)
+    assert model_cls.__name__ == "MyModel"
+
+    instance = model_cls(name="test")
+    assert instance.name == "test"
+    assert instance.count == 5
+    assert instance.rate == pytest.approx(1.0)
+    assert instance.flag is True
+
+
+def test_create_pydantic_model_from_schema_optional():
+    """Schema with anyOf (Optional pattern) should produce Optional fields."""
+    schema = {
+        "title": "OptModel",
+        "type": "object",
+        "properties": {
+            "value": {
+                "anyOf": [{"type": "integer"}, {"type": "null"}],
+                "default": None,
+            },
+        },
+    }
+    model_cls = _create_pydantic_model_from_schema(schema)
+    instance = model_cls(value=None)
+    assert instance.value is None
+    instance2 = model_cls(value=42)
+    assert instance2.value == 42
+
+
+@pytest.mark.asyncio
+async def test_guessed_pydantic_transformer_tag_matches_in_union():
+    """The guessed type's transformer name must match the union tag for deserialization."""
+    cfg = _SimplePydanticModel(name="tag_test")
+    optional_type = typing.Optional[_SimplePydanticModel]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    # Verify the literal has the expected tag
+    assert literal.scalar.union.type.structure.tag == "Pydantic Transformer"
+
+    # Verify the guessed type's transformer matches that tag
+    guessed = TypeEngine.guess_python_type(lt)
+    for arg in typing.get_args(guessed):
+        if arg is not type(None):
+            trans = TypeEngine.get_transformer(arg)
+            assert trans.name == "Pydantic Transformer"
+
+
+# ---------------------------------------------------------------------------
+# Complex type coverage for PydanticTransformer.guess_python_type
+# ---------------------------------------------------------------------------
+
+
+class _BatchMode(str, Enum):
+    LINES = "lines"
+    BYTES = "bytes"
+
+
+class _RetryPolicy(BaseModel):
+    max_retries: int = 3
+    backoff_seconds: float = 1.0
+    retryable_codes: typing.List[int] = [429, 500]
+
+
+class _FullModel(BaseModel):
+    # enum
+    mode: _BatchMode = _BatchMode.LINES
+    # list of primitives
+    tags: typing.List[str] = []
+    weights: typing.List[float] = []
+    # dict
+    metadata: typing.Dict[str, str] = {}
+    limits: typing.Dict[str, int] = {}
+    # nested model
+    retry: _RetryPolicy = _RetryPolicy()
+    # optional nested model
+    fallback_retry: typing.Optional[_RetryPolicy] = None
+    # list of nested models
+    extra_retries: typing.List[_RetryPolicy] = []
+    # dict with nested model values
+    per_stage: typing.Dict[str, _RetryPolicy] = {}
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_with_enum():
+    """Enum fields should roundtrip through the guessed type."""
+
+    class _EnumModel(BaseModel):
+        mode: _BatchMode = _BatchMode.LINES
+
+    cfg = _EnumModel(mode=_BatchMode.BYTES)
+    optional_type = typing.Optional[_EnumModel]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+    # Enum may come back as its string value via the guessed model
+    assert result.mode in (_BatchMode.BYTES, "BYTES", "bytes")
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_with_list_of_primitives():
+    """List[str] and List[float] fields should roundtrip."""
+
+    class _ListModel(BaseModel):
+        tags: typing.List[str] = []
+        weights: typing.List[float] = []
+
+    cfg = _ListModel(tags=["a", "b", "c"], weights=[0.1, 0.2, 0.7])
+    optional_type = typing.Optional[_ListModel]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+
+    assert result.tags == ["a", "b", "c"]
+    assert result.weights == pytest.approx([0.1, 0.2, 0.7])
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_with_dict():
+    """Dict[str, str] and Dict[str, int] fields should roundtrip."""
+
+    class _DictModel(BaseModel):
+        metadata: typing.Dict[str, str] = {}
+        limits: typing.Dict[str, int] = {}
+
+    cfg = _DictModel(metadata={"team": "infra"}, limits={"cpu": 4, "mem": 8192})
+    optional_type = typing.Optional[_DictModel]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+
+    assert result.metadata == {"team": "infra"}
+    assert result.limits == {"cpu": 4, "mem": 8192}
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_with_nested_model():
+    """Nested BaseModel field should roundtrip (may deserialize as dict)."""
+
+    class _Nested(BaseModel):
+        retries: int = 3
+        backoff: float = 1.0
+
+    class _Outer(BaseModel):
+        retry: _Nested = _Nested()
+
+    cfg = _Outer(retry=_Nested(retries=5, backoff=2.5))
+    optional_type = typing.Optional[_Outer]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+
+    inner = result.retry
+    if isinstance(inner, dict):
+        assert inner["retries"] == 5
+        assert inner["backoff"] == pytest.approx(2.5)
+    else:
+        assert inner.retries == 5
+        assert inner.backoff == pytest.approx(2.5)
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_with_optional_nested_model():
+    """Optional[NestedModel] field — both None and non-None."""
+
+    class _Nested(BaseModel):
+        value: int = 0
+
+    class _Outer(BaseModel):
+        nested: typing.Optional[_Nested] = None
+
+    # Non-None case
+    cfg = _Outer(nested=_Nested(value=42))
+    optional_type = typing.Optional[_Outer]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+
+    inner = result.nested
+    if isinstance(inner, dict):
+        assert inner["value"] == 42
+    else:
+        assert inner.value == 42
+
+    # None case
+    cfg_none = _Outer(nested=None)
+    literal_none = await TypeEngine.to_literal(cfg_none, optional_type, lt)
+    result_none = await TypeEngine.to_python_value(literal_none, guessed)
+    assert result_none.nested is None
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_with_list_of_nested_models():
+    """List[BaseModel] field should roundtrip."""
+
+    class _Item(BaseModel):
+        name: str
+        score: float = 0.0
+
+    class _Container(BaseModel):
+        items: typing.List[_Item] = []
+
+    cfg = _Container(items=[_Item(name="a", score=1.0), _Item(name="b", score=2.0)])
+    optional_type = typing.Optional[_Container]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+
+    assert len(result.items) == 2
+    for item in result.items:
+        if isinstance(item, dict):
+            assert item["name"] in ("a", "b")
+        else:
+            assert item.name in ("a", "b")
+
+
+@pytest.mark.asyncio
+async def test_optional_pydantic_full_model():
+    """Full model with every complex type should roundtrip."""
+    cfg = _FullModel(
+        mode=_BatchMode.BYTES,
+        tags=["prod", "v2"],
+        weights=[0.6, 0.4],
+        metadata={"team": "infra"},
+        limits={"cpu": 4},
+        retry=_RetryPolicy(max_retries=5, backoff_seconds=2.0, retryable_codes=[429]),
+        fallback_retry=_RetryPolicy(max_retries=1),
+        extra_retries=[
+            _RetryPolicy(max_retries=2, backoff_seconds=0.5),
+        ],
+        per_stage={
+            "fetch": _RetryPolicy(max_retries=3),
+        },
+    )
+    optional_type = typing.Optional[_FullModel]
+    lt = TypeEngine.to_literal_type(optional_type)
+    literal = await TypeEngine.to_literal(cfg, optional_type, lt)
+
+    guessed = TypeEngine.guess_python_type(lt)
+    result = await TypeEngine.to_python_value(literal, guessed)
+
+    assert result.tags == ["prod", "v2"]
+    assert result.weights == pytest.approx([0.6, 0.4])
+    assert result.metadata == {"team": "infra"}
+    assert result.limits == {"cpu": 4}
+
+    # nested model
+    retry = result.retry
+    if isinstance(retry, dict):
+        assert retry["max_retries"] == 5
+    else:
+        assert retry.max_retries == 5
+
+    # optional nested model (non-None)
+    fb = result.fallback_retry
+    assert fb is not None
+    if isinstance(fb, dict):
+        assert fb["max_retries"] == 1
+    else:
+        assert fb.max_retries == 1
+
+    # list of nested models
+    assert len(result.extra_retries) == 1
+
+    # dict of nested models
+    assert "fetch" in result.per_stage
+
+
+def test_guess_python_type_prefers_transformer_named_by_structure_tag():
+    class Artifact:
+        pass
+
+    class ArtifactTransformer(TypeTransformer[Artifact]):
+        def __init__(self):
+            super().__init__(name="my-artifact", t=Artifact)
+
+        def get_literal_type(self, t):
+            return types_pb2.LiteralType(
+                blob=types_pb2.BlobType(format="my-artifact", dimensionality=types_pb2.BlobType.SINGLE),
+                structure=types_pb2.TypeStructure(tag="my-artifact"),
+            )
+
+        async def to_literal(self, python_val, python_type, expected):
+            raise NotImplementedError
+
+        async def to_python_value(self, lv, expected_python_type):
+            raise NotImplementedError
+
+        def guess_python_type(self, literal_type):
+            if literal_type.structure.tag != "my-artifact":
+                raise ValueError("not an artifact")
+            return Artifact
+
+    # File is registered first and accepts any single blob; the tag must still route to the custom transformer.
+    lt = ArtifactTransformer().get_literal_type(Artifact)
+    TypeEngine.register(ArtifactTransformer())
+    try:
+        assert TypeEngine.guess_python_type(lt) is Artifact
+    finally:
+        del TypeEngine._REGISTRY[Artifact]
+
+    # With the custom transformer not loaded, File remains the fallback.
+    assert TypeEngine.guess_python_type(lt) is File

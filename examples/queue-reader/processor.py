@@ -1,7 +1,7 @@
 # /// script
 # requires-python = "==3.13"
 # dependencies = [
-#    "flyte>=0.2.0b17",
+#    "flyte",
 #    "aioboto3>=11.3.0",
 #    "asyncio",
 # ]
@@ -29,7 +29,7 @@ env = flyte.TaskEnvironment(
     ),
 )
 # Default Queue configuration (same as generator)
-DEFAULT_QUEUE_ARN = os.getenv("QUEUE_ARN")
+DEFAULT_QUEUE_ARN = os.getenv("QUEUE_ARN", "")
 
 
 def get_queue_url_from_arn(queue_arn: str) -> str:
@@ -129,6 +129,6 @@ async def main(queue_arn: str = DEFAULT_QUEUE_ARN, max_messages: int = 10) -> Li
 
 
 if __name__ == "__main__":
-    flyte.init_from_config("../../config.yaml")  # establish remote connection from within your script.
+    flyte.init_from_config()  # establish remote connection from within your script.
     run = flyte.run(main, queue_arn=DEFAULT_QUEUE_ARN, max_messages=10)  # run remotely inline and pass data.
     print(run.url)

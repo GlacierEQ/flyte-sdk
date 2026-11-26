@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import weakref
-from dataclasses import dataclass, field, replace
+from dataclasses import MISSING, dataclass, field, fields, replace
 from inspect import iscoroutinefunction
 from typing import (
     TYPE_CHECKING,
@@ -15,28 +15,40 @@ from typing import (
     Literal,
     Optional,
     ParamSpec,
+    Tuple,
     TypeAlias,
     TypeVar,
     Union,
     cast,
+    overload,
 )
 
 from flyte._pod import PodTemplate
-from flyte.errors import RuntimeSystemError, RuntimeUserError
+from flyte.errors import (
+    RuntimeSystemError,
+    RuntimeUserError,
+    SyncTaskCallInAsyncContextError,
+    TraceDoesNotAllowNestedTasksError,
+)
 
-from ._cache import Cache, CacheRequest
+from ._cache import CacheRequest
+from ._cache.cache import cache_from_request
 from ._context import internal_ctx
 from ._doc import Documentation
-from ._image import Image
+from ._image import Image, _detect_python_version
+from ._link import Link
 from ._resources import Resources
 from ._retry import RetryStrategy
 from ._reusable_environment import ReusePolicy
 from ._secret import SecretRequest
 from ._timeout import TimeoutType
-from .models import NativeInterface, SerializationContext
+from ._trigger import Trigger
+from .models import MAX_INLINE_IO_BYTES, NativeInterface, SerializationContext
 
 if TYPE_CHECKING:
-    from flyteidl.core.tasks_pb2 import DataLoadingConfig
+    from types import CodeType
+
+    from flyteidl2.core.tasks_pb2 import DataLoadingConfig
 
     from ._task_environment import TaskEnvironment
 
@@ -45,11 +57,40 @@ R = TypeVar("R")  # return type
 
 AsyncFunctionType: TypeAlias = Callable[P, Coroutine[Any, Any, R]]
 SyncFunctionType: TypeAlias = Callable[P, R]
-FunctionTypes: TypeAlias = Union[AsyncFunctionType, SyncFunctionType]
+FunctionTypes: TypeAlias = AsyncFunctionType | SyncFunctionType
+F = TypeVar("F", bound=FunctionTypes)
+
+
+def _rebuild_as(
+    task: TaskTemplate[P, R, F], plugin_task_class: type[AsyncFunctionTaskTemplate[P, R, F]]
+) -> AsyncFunctionTaskTemplate[P, R, F]:
+    """
+    Rebuild `task` as `plugin_task_class`, which is how a plugin's behavior is applied since
+    `dataclasses.replace` cannot change the class.
+
+    A field is carried over unless the plugin class redefines its default (`task_type`,
+    `task_type_version`, `debuggable`, ...) and `task` still holds its own class default, in which
+    case the plugin's default wins. That way a task that never touched a field picks up the
+    plugin's value, while anything explicitly set on the task is preserved.
+    """
+    task_defaults = {f.name: f.default for f in fields(type(task))}
+    plugin_defaults = {f.name: f.default for f in fields(plugin_task_class)}
+
+    carried = {}
+    for f in fields(task):
+        if not f.init:
+            continue
+        value = getattr(task, f.name)
+        default = task_defaults.get(f.name, MISSING)
+        plugin_default = plugin_defaults.get(f.name, MISSING)
+        if plugin_default is not MISSING and plugin_default != default and value == default:
+            continue
+        carried[f.name] = value
+    return plugin_task_class(**carried)
 
 
 @dataclass(kw_only=True)
-class TaskTemplate(Generic[P, R]):
+class TaskTemplate(Generic[P, R, F]):
     """
     Task template is a template for a task that can be executed. It defines various parameters for the task, which
     can be defined statically at the time of task definition or dynamically at the time of task invocation using
@@ -62,46 +103,70 @@ class TaskTemplate(Generic[P, R]):
         pass
     ```
 
-    :param name: Optional The name of the task (defaults to the function name)
-    :param task_type: Router type for the task, this is used to determine how the task will be executed.
-     This is usually set to match with th execution plugin.
-    :param image: Optional The image to use for the task, if set to "auto" will use the default image for the python
-    version with flyte installed
-    :param resources: Optional The resources to use for the task
-    :param cache: Optional The cache policy for the task, defaults to auto, which will cache the results of the task.
-    :param interruptable: Optional The interruptable policy for the task, defaults to False, which means the task
-     will not be scheduled on interruptable nodes. If set to True, the task will be scheduled on interruptable nodes,
-     and the code should handle interruptions and resumptions.
-    :param retries: Optional The number of retries for the task, defaults to 0, which means no retries.
-    :param reusable: Optional The reusability policy for the task, defaults to None, which means the task environment
-    will not be reused across task invocations.
-    :param docs: Optional The documentation for the task, if not provided the function docstring will be used.
-    :param env: Optional The environment variables to set for the task.
-    :param secrets: Optional The secrets that will be injected into the task at runtime.
-    :param timeout: Optional The timeout for the task.
+    Args:
+        name: Optional The name of the task (defaults to the function name)
+        task_type: Router type for the task, this is used to determine how the task will be executed.
+            This is usually set to match with th execution plugin.
+        image: Optional The image to use for the task, if set to "auto" will use the default image for the python
+            version with flyte installed
+        resources: Optional The resources to use for the task
+        cache: Optional The cache policy for the task, defaults to auto, which will cache the results of the task.
+        interruptible: Optional The interruptible policy for the task, defaults to False, which means the task
+            will not be scheduled on interruptible nodes. If set to True, the task will be scheduled on
+            interruptible nodes, and the code should handle interruptions and resumptions.
+        retries: Optional The number of retries for the task, defaults to 0, which means no retries.
+        reusable: Optional The reusability policy for the task, defaults to None, which means the task environment
+            will not be reused across task invocations.
+        docs: Optional The documentation for the task, if not provided the function docstring will be used.
+        env_vars: Optional The environment variables to set for the task.
+        secrets: Optional The secrets that will be injected into the task at runtime.
+        service_account: Optional Kubernetes service account to run task pods as.
+        timeout: Optional The timeout for the task.
+        max_inline_io_bytes: Maximum allowed size (in bytes) for all inputs and outputs passed directly to the task
+            (e.g., primitives, strings, dicts). Does not apply to files, directories, or dataframes.
+        pod_template: Optional The pod template to use for the task.
+        report: Optional Whether to report the task execution to the Flyte console, defaults to False.
+        queue: Optional The queue to use for the task. If not provided, the default queue will be used.
+        debuggable: Optional Whether the task supports debugging capabilities, defaults to False.
     """
 
     name: str
     interface: NativeInterface
-    friendly_name: str = ""
+    short_name: str = ""
     task_type: str = "python"
     task_type_version: int = 0
-    image: Union[str, Image, Literal["auto"]] = "auto"
+    image: Union[str, Image, Literal["auto"]] | None = "auto"
     resources: Optional[Resources] = None
-    cache: CacheRequest = "auto"
-    interruptable: bool = False
+    cache: CacheRequest = "disable"
+    interruptible: bool = False
     retries: Union[int, RetryStrategy] = 0
     reusable: Union[ReusePolicy, None] = None
     docs: Optional[Documentation] = None
-    env: Optional[Dict[str, str]] = None
+    env_vars: Optional[Dict[str, str]] = None
     secrets: Optional[SecretRequest] = None
+    service_account: Optional[str] = None
     timeout: Optional[TimeoutType] = None
     pod_template: Optional[Union[str, PodTemplate]] = None
     report: bool = False
+    queue: Optional[str] = None
+    debuggable: bool = False
+    entrypoint: bool = False
+    produces_artifacts: bool = False
 
     parent_env: Optional[weakref.ReferenceType[TaskEnvironment]] = None
-    local: bool = field(default=False, init=False)
+    parent_env_name: Optional[str] = None
     ref: bool = field(default=False, init=False, repr=False, compare=False)
+    # False for tasks the backend executes itself: they are serialized without a container, an
+    # image or a code bundle. Set by the task type, not by users.
+    runs_in_container: bool = field(default=True, init=False, repr=False, compare=False)
+    # The kind of worker that runs this task (TaskTemplate.worker_kind), by its WorkerKind name
+    # without the prefix, lower case: "" for the default worker, which runs containers and plugin
+    # tasks. The scheduler sends the task only to workers of this kind. Set by the task type, not
+    # by users.
+    worker_kind: str = field(default="", init=False, repr=False, compare=False)
+    max_inline_io_bytes: int = MAX_INLINE_IO_BYTES
+    triggers: Tuple[Trigger, ...] = field(default_factory=tuple)
+    links: Tuple[Link, ...] = field(default_factory=tuple)
 
     # Only used in python 3.10 and 3.11, where we cannot use markcoroutinefunction
     _call_as_synchronous: bool = False
@@ -109,27 +174,37 @@ class TaskTemplate(Generic[P, R]):
     def __post_init__(self):
         # Auto set the image based on the image request
         if self.image == "auto":
-            self.image = Image.from_debian_base()
+            # The default image follows the local interpreter by design, so no warning here.
+            self.image = Image.from_debian_base(python_version=_detect_python_version())
         elif isinstance(self.image, str):
             self.image = Image.from_base(str(self.image))
 
-        # Auto set cache based on the cache request
-        if isinstance(self.cache, str):
-            match self.cache:
-                case "auto":
-                    self.cache = Cache(behavior="auto")
-                case "override":
-                    self.cache = Cache(behavior="override")
-                case "disable":
-                    self.cache = Cache(behavior="disable")
+        # Auto set cache based on the cache request. `cache_from_request` is the same
+        # coercion `task_serde` applies, and it is the only one that runs `Cache.__post_init__`
+        # -- which is where the alias table and the "Invalid cache behavior" message live. The
+        # three-case `match` this replaces re-implemented a subset of it and silently left
+        # anything else as the raw string: `cache="always"` was accepted and stored as
+        # `'always'`, and `cache="enable"` never reached the alias that exists for it.
+        self.cache = cache_from_request(self.cache)
 
         # if retries is set to int, convert to RetryStrategy
         if isinstance(self.retries, int):
             self.retries = RetryStrategy(count=self.retries)
+        elif self.retries is not None and not isinstance(self.retries, RetryStrategy):
+            # A bare `retries=` of any other type is left untouched here and reaches
+            # `get_proto_retry_strategy`, which does `retries.count`: `retries=1.5` dies as
+            # `AttributeError: 'float' object has no attribute 'count'`, and `retries="3"` gets
+            # *past* that access -- `str.count` is a real method -- only to die as
+            # `TypeError: 'builtin_function_or_method' object cannot be interpreted as an integer`,
+            # which names nothing the user wrote. Reject the bare spelling here so it reads like
+            # the field spelling `RetryStrategy(count=...)`, which validates in __post_init__.
+            raise ValueError(f"retries must be an int (a retry count) or a flyte.RetryStrategy, got {self.retries!r}")
 
-        if self.friendly_name == "":
-            # If friendly_name is not set, use the name of the task
-            self.friendly_name = self.name
+        if self.short_name == "":
+            # If short_name is not set, use the name of the task
+            self.short_name = self.name
+        if self.service_account is not None and not isinstance(self.service_account, str):
+            raise TypeError(f"Expected service_account to be of type str, got {type(self.service_account)}")
 
     def __getstate__(self):
         """
@@ -147,6 +222,21 @@ class TaskTemplate(Generic[P, R]):
         """
         self.__dict__.update(state)
         self.parent_env = None
+
+    def __copy__(self):
+        """
+        Shallow copy that keeps `parent_env`. `__getstate__`/`__setstate__` exist for pickling, where the
+        weakref cannot travel; a same-process copy can hold it. Without this hook `copy.copy` falls through
+        to those hooks and the copy loses its environment, which strips `TaskSpec.environment`
+        (name/description) from every deployed task (see `_deploy._with_local_sys_paths`).
+        """
+        new = self.__class__.__new__(self.__class__)
+        new.__dict__.update(self.__dict__)
+        return new
+
+    @property
+    def source_file(self) -> Optional[str]:
+        return None
 
     async def pre(self, *args, **kwargs) -> Dict[str, Any]:
         """
@@ -183,15 +273,16 @@ class TaskTemplate(Generic[P, R]):
         """
         return {}
 
-    def data_loading_config(self, sctx: SerializationContext) -> DataLoadingConfig:
+    def data_loading_config(self, sctx: SerializationContext) -> Optional[DataLoadingConfig]:
         """
         This configuration allows executing raw containers in Flyte using the Flyte CoPilot system
         Flyte CoPilot, eliminates the needs of sdk inside the container. Any inputs required by the users container
         are side-loaded in the input_path
         Any outputs generated by the user container - within output_path are automatically uploaded
         """
+        return None
 
-    def container_args(self, sctx: SerializationContext) -> List[str]:
+    def container_args(self, serialize_context: SerializationContext) -> List[str]:
         """
         Returns the container args for the task. This is a set of key-value pairs that can be used to
         configure the task execution environment at runtime. This is usually used by plugins.
@@ -210,6 +301,14 @@ class TaskTemplate(Generic[P, R]):
     @property
     def native_interface(self) -> NativeInterface:
         return self.interface
+
+    @overload
+    async def aio(self: TaskTemplate[P, R, SyncFunctionType], *args: P.args, **kwargs: P.kwargs) -> R: ...
+
+    @overload
+    async def aio(
+        self: TaskTemplate[P, R, AsyncFunctionType], *args: P.args, **kwargs: P.kwargs
+    ) -> Coroutine[Any, Any, R]: ...
 
     async def aio(self, *args: P.args, **kwargs: P.kwargs) -> Coroutine[Any, Any, R] | R:
         """
@@ -230,13 +329,18 @@ class TaskTemplate(Generic[P, R]):
                 collect.append(my_legacy_task.aio(x))
             return asyncio.gather(*collect)
         ```
-        :param args:
-        :param kwargs:
-        :return:
+        Args:
+            args:
+            kwargs:
         """
-
         ctx = internal_ctx()
         if ctx.is_task_context():
+            if ctx.is_in_trace():
+                raise TraceDoesNotAllowNestedTasksError(
+                    f"Task {self.name} is invoked from inside a `flyte.trace`. "
+                    "You can continue using the task function, as a regular"
+                    "python function using `task`.forward(...) facade."
+                )
             from ._internal.controllers import get_controller
 
             # If we are in a task context, that implies we are executing a Run.
@@ -252,9 +356,20 @@ class TaskTemplate(Generic[P, R]):
             else:
                 raise RuntimeSystemError("BadContext", "Controller is not initialized.")
         else:
+            from flyte._logging import logger
+
+            logger.warning(f"Task {self.name} running aio outside of a task context.")
             # Local execute, just stay out of the way, but because .aio is used, we want to return an awaitable,
             # even for synchronous tasks. This is to support migration.
             return self.forward(*args, **kwargs)
+
+    @overload
+    def __call__(self: TaskTemplate[P, R, SyncFunctionType], *args: P.args, **kwargs: P.kwargs) -> R: ...
+
+    @overload
+    def __call__(
+        self: TaskTemplate[P, R, AsyncFunctionType], *args: P.args, **kwargs: P.kwargs
+    ) -> Coroutine[Any, Any, R]: ...
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> Coroutine[Any, Any, R] | R:
         """
@@ -269,6 +384,12 @@ class TaskTemplate(Generic[P, R]):
         try:
             ctx = internal_ctx()
             if ctx.is_task_context():
+                if ctx.is_in_trace():
+                    raise TraceDoesNotAllowNestedTasksError(
+                        f"Task {self.name} is invoked from inside a `flyte.trace`. "
+                        "You can continue using the task function, as a regular"
+                        "python function using `task`.forward(...) facade."
+                    )
                 # If we are in a task context, that implies we are executing a Run.
                 # In this scenario, we should submit the task to the controller.
                 # We will also check if we are not initialized, It is not expected to be not initialized
@@ -279,6 +400,21 @@ class TaskTemplate(Generic[P, R]):
                     raise RuntimeSystemError("BadContext", "Controller is not initialized.")
 
                 if self._call_as_synchronous:
+                    # A blocking call is only safe from a plain thread. Sync task bodies run in one
+                    # (run_sync_in_thread), so this trips only inside async code, where blocking the
+                    # event loop can hang the run (it also services the controller failure watch).
+                    in_event_loop = True
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        in_event_loop = False
+                    if in_event_loop:
+                        call_name = getattr(getattr(self, "func", None), "__name__", self.name)
+                        raise SyncTaskCallInAsyncContextError(
+                            f"Sync task '{self.name}' was called in a blocking way from async code. "
+                            f"This blocks the event loop and can hang the run. "
+                            f"Use `await {call_name}.aio(...)` instead."
+                        )
                     fut = controller.submit_sync(self, *args, **kwargs)
                     x = fut.result(None)
                     return x
@@ -299,31 +435,78 @@ class TaskTemplate(Generic[P, R]):
         Think of this as a local execute method for your task. This function will be invoked by the __call__ method
         when not in a Flyte task execution context.  See the implementation below for an example.
 
-        :param args:
-        :param kwargs:
-        :return:
+        Args:
+            args:
+            kwargs:
         """
         raise NotImplementedError
+
+    def _replace(self, **changes: Any) -> TaskTemplate:
+        """
+        Return a copy of this task with `changes` applied, for `override`.
+
+        A task class whose `__init__` doesn't take its dataclass fields must implement this itself, since
+        `dataclasses.replace` calls `__init__` with them.
+        """
+        return replace(self, **changes)
 
     def override(
         self,
         *,
+        short_name: Optional[str] = None,
         resources: Optional[Resources] = None,
-        cache: CacheRequest = "auto",
+        cache: Optional[CacheRequest] = None,
         retries: Union[int, RetryStrategy] = 0,
         timeout: Optional[TimeoutType] = None,
         reusable: Union[ReusePolicy, Literal["off"], None] = None,
-        env: Optional[Dict[str, str]] = None,
+        env_vars: Optional[Dict[str, str]] = None,
         secrets: Optional[SecretRequest] = None,
+        service_account: Optional[str] = None,
+        max_inline_io_bytes: int | None = None,
+        pod_template: Optional[Union[str, PodTemplate]] = None,
+        queue: Optional[str] = None,
+        interruptible: Optional[bool] = None,
+        entrypoint: Optional[bool] = None,
+        produces_artifacts: Optional[bool] = None,
+        links: Tuple[Link, ...] = (),
+        plugin_config: Optional[Any] = None,
         **kwargs: Any,
     ) -> TaskTemplate:
         """
         Override various parameters of the task template. This allows for dynamic configuration of the task
         when it is called, such as changing the image, resources, cache policy, etc.
+
+        Args:
+            short_name: Optional override for the short name of the task.
+            resources: Optional override for the resources to use for the task.
+            cache: Optional override for the cache policy for the task.
+            retries: Optional override for the number of retries for the task.
+            timeout: Optional override for the timeout for the task.
+            reusable: Optional override for the reusability policy for the task.
+            env_vars: Optional override for the environment variables to set for the task.
+            secrets: Optional override for the secrets that will be injected into the task at runtime.
+            service_account: Optional override for the Kubernetes service account to run task pods as.
+            max_inline_io_bytes: Optional override for the maximum allowed size (in bytes) for all inputs and outputs
+                passed directly to the task.
+            pod_template: Optional override for the pod template to use for the task.
+            queue: Optional override for the queue to use for the task.
+            interruptible: Optional override for the interruptible policy for the task.
+            entrypoint: Optional override for the entrypoint flag for the task.
+            produces_artifacts: Optional override for the produces_artifacts flag for the task.
+            links: Optional override for the Links associated with the task.
+            plugin_config: Optional override for the plugin specific configuration. Only supported by task
+                templates that declare a `plugin_config` field.
+            kwargs: Additional keyword arguments for further overrides. Some fields like name, image, docs,
+                and interface cannot be overridden.
+
+        Returns:
+            A new TaskTemplate instance with the overridden parameters.
         """
         cache = cache or self.cache
         retries = retries or self.retries
         timeout = timeout or self.timeout
+        max_inline_io_bytes = max_inline_io_bytes or self.max_inline_io_bytes
+
         reusable = reusable or self.reusable
         if reusable == "off":
             reusable = None
@@ -335,7 +518,7 @@ class TaskTemplate(Generic[P, R]):
                     " Reusable tasks will use the parent env's resources. You can disable reusability and"
                     " override resources if needed. (set reusable='off')"
                 )
-            if env is not None:
+            if env_vars is not None:
                 raise ValueError(
                     "Cannot override env when reusable is set."
                     " Reusable tasks will use the parent env's env. You can disable reusability and "
@@ -347,10 +530,21 @@ class TaskTemplate(Generic[P, R]):
                     " Reusable tasks will use the parent env's secrets. You can disable reusability and "
                     "override secrets if needed. (set reusable='off')"
                 )
+            if service_account is not None:
+                raise ValueError(
+                    "Cannot override service_account when reusable is set."
+                    " Reusable tasks will use the parent env's service_account. You can disable reusability and "
+                    "override service_account if needed. (set reusable='off')"
+                )
 
         resources = resources or self.resources
-        env = env or self.env
+        env_vars = env_vars or self.env_vars
         secrets = secrets or self.secrets
+        service_account = service_account or self.service_account
+
+        interruptible = interruptible if interruptible is not None else self.interruptible
+        entrypoint = entrypoint if entrypoint is not None else self.entrypoint
+        produces_artifacts = produces_artifacts if produces_artifacts is not None else self.produces_artifacts
 
         for k, v in kwargs.items():
             if k == "name":
@@ -362,58 +556,60 @@ class TaskTemplate(Generic[P, R]):
             if k == "interface":
                 raise ValueError("Interface cannot be overridden")
 
-        return replace(
-            self,
+        task_template_class: type[AsyncFunctionTaskTemplate[P, R, F]] | None = None
+        if plugin_config is not None:
+            from ._task_plugins import TaskPluginRegistry
+
+            task_template_class = TaskPluginRegistry.find(config_type=type(plugin_config))
+            if task_template_class is None:
+                raise ValueError(
+                    f"No task plugin found for config type {type(plugin_config)}. "
+                    f"Please register a plugin using flyte.extend.TaskPluginRegistry.register() api."
+                )
+            kwargs["plugin_config"] = plugin_config
+
+        new_task = self._replace(
+            short_name=short_name or self.short_name,
             resources=resources,
             cache=cache,
             retries=retries,
             timeout=timeout,
             reusable=cast(Optional[ReusePolicy], reusable),
-            env=env,
+            env_vars=env_vars,
             secrets=secrets,
+            service_account=service_account,
+            max_inline_io_bytes=max_inline_io_bytes,
+            pod_template=pod_template or self.pod_template,
+            interruptible=interruptible,
+            entrypoint=entrypoint,
+            produces_artifacts=produces_artifacts,
+            queue=queue or self.queue,
+            links=links or self.links,
+            **kwargs,
         )
+
+        if task_template_class is not None and not isinstance(new_task, task_template_class):
+            # Plugin behavior (task_type, custom config serialization) lives on the template class, which
+            # `replace` cannot change, so rebuild as the plugin's class.
+            task_template_class = cast(type[AsyncFunctionTaskTemplate[P, R, F]], task_template_class)
+            new_task = _rebuild_as(new_task, task_template_class)
+
+        return new_task
 
 
 @dataclass(kw_only=True)
-class AsyncFunctionTaskTemplate(TaskTemplate[P, R]):
-    """
-    A task template that wraps an asynchronous functions. This is automatically created when an asynchronous function
-    is decorated with the task decorator.
-    """
+class RuntimeTaskTemplate(TaskTemplate[P, R, F]):
+    """Task template for Python-runtime tasks that execute through the Flyte task entrypoint."""
 
-    func: FunctionTypes
-    plugin_config: Optional[Any] = None  # This is used to pass plugin specific configuration
-
-    def __post_init__(self):
-        super().__post_init__()
-        if not iscoroutinefunction(self.func):
-            self._call_as_synchronous = True
-
-    def forward(self, *args: P.args, **kwargs: P.kwargs) -> Coroutine[Any, Any, R] | R:
-        # In local execution, we want to just call the function. Note we're not awaiting anything here.
-        # If the function was a coroutine function, the coroutine is returned and the await that the caller has
-        # in front of the task invocation will handle the awaiting.
-        return self.func(*args, **kwargs)
-
-    async def execute(self, *args: P.args, **kwargs: P.kwargs) -> R:
-        """
-        This is the execute method that will be called when the task is invoked. It will call the actual function.
-        # TODO We may need to keep this as the bare func execute, and need a pre and post execute some other func.
-        """
-
-        ctx = internal_ctx()
-        assert ctx.data.task_context is not None, "Function should have already returned if not in a task context"
-        ctx_data = await self.pre(*args, **kwargs)
-        tctx = ctx.data.task_context.replace(data=ctx_data)
-        with ctx.replace_task_context(tctx):
-            if iscoroutinefunction(self.func):
-                v = await self.func(*args, **kwargs)
-            else:
-                v = self.func(*args, **kwargs)
-            await self.post(v)
-        return v
+    task_resolver: Optional[Any] = None
 
     def container_args(self, serialize_context: SerializationContext) -> List[str]:
+        # Always emit the template and let the backend substitute the run's start time at launch.
+        # We deliberately do NOT bake a concrete time when serializing the task template: for reusable
+        # (actor) containers the args are fixed for the container's lifetime, so a baked time would be
+        # wrong for every execution after the first; the run start time is threaded per-execution instead.
+        run_start_time_arg = "{{.runStartTime}}"
+
         args = [
             "a0",
             "--inputs",
@@ -432,6 +628,8 @@ class AsyncFunctionTaskTemplate(TaskTemplate[P, R]):
             "{{.runName}}",
             "--name",
             "{{.actionName}}",
+            "--run-start-time",
+            run_start_time_arg,
         ]
         # Add on all the known images
         if serialize_context.image_cache and serialize_context.image_cache.serialized_form:
@@ -449,19 +647,87 @@ class AsyncFunctionTaskTemplate(TaskTemplate[P, R]):
 
         if not serialize_context.code_bundle or not serialize_context.code_bundle.pkl:
             # If we do not have a code bundle, or if we have one, but it is not a pkl, we need to add the resolver
+            resolver = self.task_resolver
+            if resolver is None:
+                from flyte._internal.resolvers.default import DefaultTaskResolver
 
-            from flyte._internal.resolvers.default import DefaultTaskResolver
+                resolver = DefaultTaskResolver()
 
-            _task_resolver = DefaultTaskResolver()
+            if not serialize_context.root_dir:
+                raise RuntimeSystemError(
+                    "SerializationError",
+                    "Root dir is required for default task resolver when no code bundle is provided.",
+                )
             args = [
                 *args,
                 *[
                     "--resolver",
-                    _task_resolver.import_path,
-                    *_task_resolver.loader_args(task=self, root_dir=serialize_context.root_dir),
+                    resolver.import_path,
+                    *resolver.loader_args(task=self, root_dir=serialize_context.root_dir),
                 ],
             ]
 
         assert all(isinstance(item, str) for item in args), f"All args should be strings, non string item = {args}"
 
         return args
+
+
+@dataclass(kw_only=True)
+class AsyncFunctionTaskTemplate(RuntimeTaskTemplate[P, R, F]):
+    """
+    A task template that wraps an asynchronous functions. This is automatically created when an asynchronous function
+    is decorated with the task decorator.
+    """
+
+    func: F
+    plugin_config: Optional[Any] = None  # This is used to pass plugin specific configuration
+    debuggable: bool = True
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not iscoroutinefunction(self.func):
+            self._call_as_synchronous = True
+
+    @property
+    def source_file(self) -> Optional[str]:
+        """
+        Returns the source file of the function, if available. This is useful for debugging and tracing.
+        """
+        if hasattr(self.func, "__code__") and self.func.__code__:
+            return cast("CodeType", self.func.__code__).co_filename
+        return None
+
+    @property
+    def json_schema(self) -> Dict[str, Any]:
+        """JSON schema for the task inputs, following the Flyte standard.
+
+        Delegates to NativeInterface.json_schema, which uses the type engine to
+        produce a LiteralType per input and converts to JSON schema.
+        """
+        return self.interface.json_schema
+
+    def forward(self, *args: P.args, **kwargs: P.kwargs) -> Coroutine[Any, Any, R] | R:
+        # In local execution, we want to just call the function. Note we're not awaiting anything here.
+        # If the function was a coroutine function, the coroutine is returned and the await that the caller has
+        # in front of the task invocation will handle the awaiting.
+        return self.func(*args, **kwargs)
+
+    async def execute(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        """
+        This is the execute method that will be called when the task is invoked. It will call the actual function.
+        # TODO We may need to keep this as the bare func execute, and need a pre and post execute some other func.
+        """
+        from flyte._utils.asyncify import run_sync_in_thread
+
+        ctx = internal_ctx()
+        assert ctx.data.task_context is not None, "Function should have already returned if not in a task context"
+        ctx_data = await self.pre(*args, **kwargs)
+        tctx = ctx.data.task_context.replace(data=ctx_data)
+        with ctx.replace_task_context(tctx):
+            if iscoroutinefunction(self.func):
+                v = await self.func(*args, **kwargs)
+            else:
+                v = await run_sync_in_thread(self.func, *args, **kwargs)
+
+            await self.post(v)
+        return v

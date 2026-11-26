@@ -12,9 +12,7 @@ import flyte
 
 env = flyte.TaskEnvironment(
     name="recursion",
-    image=flyte.Image.from_uv_script(
-        __file__, registry="ghcr.io/flyteorg", name="flyte", arch=("linux/amd64", "linux/arm64")
-    ),
+    image=flyte.Image.from_uv_script(__file__, registry="ghcr.io/flyteorg", name="flyte"),
 )
 
 
@@ -41,11 +39,14 @@ async def tree(max_depth: int = 3, n_children: int = 2, index: int = 1, depth: i
 async def main_builder():
     from flyte._internal.imagebuild.image_builder import ImageBuildEngine
 
-    return await ImageBuildEngine.build(env.image)
+    assert isinstance(env.image, flyte.Image)
+    result = await ImageBuildEngine.build(env.image)
+    print(f"Built image URI: {result.uri}")
+    return result
 
 
 async def main():
-    await flyte.init_from_config.aio("../../config.yaml")
+    await flyte.init_from_config.aio()
     out = await flyte.run.aio(tree, max_depth=2, n_children=2)
 
     print(f"Total nodes in the tree: {out}")

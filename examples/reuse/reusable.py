@@ -18,13 +18,13 @@ import flyte
 #     .with_local_v2()
 # )
 
-actor_image = flyte.Image.from_debian_base().with_pip_packages("unionai-reuse==0.1.3")
+actor_image = flyte.Image.from_debian_base().with_pip_packages("unionai-reuse")
 
 env = flyte.TaskEnvironment(
     name="reusable",
     resources=flyte.Resources(memory="500Mi", cpu=1),
     reusable=flyte.ReusePolicy(
-        replicas=4,  # Min of 2 replacas are needed to ensure no-starvation of tasks.
+        replicas=(1, 4),  # Min of 2 replicas are needed to ensure no-starvation of tasks.
         idle_ttl=300,
     ),
     image=actor_image,
@@ -60,7 +60,7 @@ async def main(n: int) -> List[int]:
 
 
 if __name__ == "__main__":
-    flyte.init_from_config("../../config.yaml")  # establish remote connection from within your script.
+    flyte.init_from_config()  # establish remote connection from within your script.
     run = flyte.run(main, n=30)  # run remotely inline and pass data.
     print(run.url)
     run.wait()  # wait for the run to finish.
@@ -69,4 +69,4 @@ if __name__ == "__main__":
     # print(run.name)
     # print(run.url)
     #
-    # run.wait(run)  # stream the logs from the root action to the terminal.
+    # run.wait()  # stream the logs from the root action to the terminal.

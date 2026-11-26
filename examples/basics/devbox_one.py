@@ -13,18 +13,20 @@ env = flyte.TaskEnvironment(
 @env.task
 async def say_hello(data: str, lt: List[int]) -> str:
     print(f"Hello, world! - {flyte.ctx().action}")
+    print(flyte.ctx().run_start_time)
     return f"Hello {data} {lt}"
 
 
 @env.task
 async def square(i: int = 3) -> int:
     print(flyte.ctx().action)
+    print(flyte.ctx().run_start_time)
     return i * i
 
 
-@env.task
+@env.task(entrypoint=True)
 async def say_hello_nested(data: str = "default string", n: int = 3) -> str:
-    print(f"Hello, nested! - {flyte.ctx().action}")
+    print(f"Hello, nested! - {flyte.ctx().action}, {flyte.ctx().run_start_time}")
     coros = []
     for i in range(n):
         coros.append(square(i=i))
@@ -34,8 +36,15 @@ async def say_hello_nested(data: str = "default string", n: int = 3) -> str:
 
 
 if __name__ == "__main__":
-    flyte.init_from_config("../../config.yaml")
-    run = flyte.with_runcontext(log_level=logging.DEBUG).run(say_hello_nested, data="hello world", n=10)
+    flyte.init_from_config()
+    run = flyte.with_runcontext(
+        log_level=logging.DEBUG,
+        env_vars={"KEY": "V"},
+        labels={"Label1": "V1"},
+        annotations={"Ann": "ann"},
+        overwrite_cache=True,
+        interruptible=False,
+    ).run(say_hello_nested, data="hello world", n=10)
     print(run.name)
     print(run.url)
     run.wait()

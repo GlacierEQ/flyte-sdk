@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 import typing
 from collections import OrderedDict
@@ -6,19 +7,20 @@ from pathlib import Path
 
 import mock
 import pytest
-from flyteidl.core import literals_pb2, types_pb2
+from flyteidl2.core import literals_pb2, types_pb2
 from fsspec.utils import get_protocol
 
 import flyte
 from flyte._context import Context, RawDataPath, internal_ctx
 from flyte._utils.lazy_module import is_imported
-from flyte.io._dataframe.dataframe import (
+from flyte.io import (
     PARQUET,
     DataFrame,
+)
+from flyte.io.extend import (
     DataFrameDecoder,
     DataFrameEncoder,
     DataFrameTransformerEngine,
-    extract_cols_and_format,
 )
 from flyte.models import SerializationContext
 from flyte.types import TypeEngine
@@ -77,28 +79,30 @@ async def test_aio_running(ctx_with_test_raw_data_path):
 
     await flyte.init.aio()
     result = await flyte.run.aio(t1, a=generate_pandas())
-    assert isinstance(result.outputs(), pd.DataFrame)
+    assert isinstance(result.outputs()[0], pd.DataFrame)
     result = flyte.run(t1, a=generate_pandas())
-    assert isinstance(result.outputs(), pd.DataFrame)
+    assert isinstance(result.outputs()[0], pd.DataFrame)
 
     # this should be an empty string format
     flyte_interface = task_serde.transform_native_to_typed_interface(t1.native_interface)
-    assert flyte_interface.outputs.variables["o0"].type.structured_dataset_type.format == ""
-    assert flyte_interface.inputs.variables["a"].type.structured_dataset_type.format == ""
+    outputs_dict = {entry.key: entry.value for entry in flyte_interface.outputs.variables}
+    inputs_dict = {entry.key: entry.value for entry in flyte_interface.inputs.variables}
+    assert outputs_dict["o0"].type.structured_dataset_type.format == ""
+    assert inputs_dict["a"].type.structured_dataset_type.format == ""
 
 
 @pytest.mark.asyncio
 async def test_setting_of_unset_formats():
     custom = typing.Annotated[DataFrame, "parquet"]
-    example = custom(dataframe=df, uri="/path")
+    example = custom.from_df(val=df, uri="/path")
     # It's okay that the annotation is not used here yet.
-    assert example.file_format == ""
+    assert example.format == ""
 
     env = flyte.TaskEnvironment(name="hello_world-test-sd")
 
     @env.task
     async def t2(path: str) -> DataFrame:
-        sd = DataFrame(val=df, uri=path)
+        sd = DataFrame.from_df(val=df, uri=path)
         return sd
 
     @env.task
@@ -110,148 +114,17 @@ async def test_setting_of_unset_formats():
         res = await wf(path=fname)
         # This should be empty because we're not doing flyte.run, which means the encoder/decoder isn't getting
         # called at all.
-        assert res.file_format == ""
+        assert res.format == ""
         res = flyte.run(wf, path=fname)
         # Now that it's passed through an encoder however, it should be set.
-        assert res.outputs().file_format == "parquet"
-
-
-def test_types_pandas():
-    pt = pd.DataFrame
-    lt = TypeEngine.to_literal_type(pt)
-    assert lt.structured_dataset_type is not None
-    assert lt.structured_dataset_type.format == ""
-    assert lt.structured_dataset_type.columns == []
-
-    pt = typing.Annotated[pd.DataFrame, "csv"]
-    lt = TypeEngine.to_literal_type(pt)
-    assert lt.structured_dataset_type.format == "csv"
-
-
-def test_annotate_extraction():
-    xyz = typing.Annotated[pd.DataFrame, "myformat"]
-    a, b, c, d = extract_cols_and_format(xyz)
-    assert a is pd.DataFrame
-    assert b is None
-    assert c == "myformat"
-    assert d is None
-
-    a, b, c, d = extract_cols_and_format(pd.DataFrame)
-    assert a is pd.DataFrame
-    assert b is None
-    assert c == ""
-    assert d is None
-
-
-def test_types_annotated():
-    pt = typing.Annotated[pd.DataFrame, my_cols]
-    lt = TypeEngine.to_literal_type(pt)
-    assert len(lt.structured_dataset_type.columns) == 4
-    assert (
-        lt.structured_dataset_type.columns[0].literal_type.map_value_type.map_value_type.simple
-        == types_pb2.SimpleType.INTEGER
-    )
-    assert (
-        lt.structured_dataset_type.columns[1].literal_type.collection_type.collection_type.simple
-        == types_pb2.SimpleType.INTEGER
-    )
-    assert lt.structured_dataset_type.columns[2].literal_type.simple == types_pb2.SimpleType.INTEGER
-    assert lt.structured_dataset_type.columns[3].literal_type.simple == types_pb2.SimpleType.STRING
-
-    pt = typing.Annotated[pd.DataFrame, PARQUET, arrow_schema]
-    lt = TypeEngine.to_literal_type(pt)
-    assert lt.structured_dataset_type.external_schema_type == "arrow"
-    assert "some_string" in str(lt.structured_dataset_type.external_schema_bytes)
-
-    pt = typing.Annotated[pd.DataFrame, OrderedDict(a=None)]
-    with pytest.raises(AssertionError, match="type None is currently not supported by DataFrame"):
-        TypeEngine.to_literal_type(pt)
-
-
-def test_types_sd():
-    pt = DataFrame
-    lt = TypeEngine.to_literal_type(pt)
-    assert lt.structured_dataset_type is not None
-
-    pt = typing.Annotated[DataFrame, my_cols]
-    lt = TypeEngine.to_literal_type(pt)
-    assert len(lt.structured_dataset_type.columns) == 4
-
-    pt = typing.Annotated[DataFrame, my_cols, "csv"]
-    lt = TypeEngine.to_literal_type(pt)
-    assert len(lt.structured_dataset_type.columns) == 4
-    assert lt.structured_dataset_type.format == "csv"
-
-    pt = typing.Annotated[DataFrame, {}, "csv"]
-    lt = TypeEngine.to_literal_type(pt)
-    assert len(lt.structured_dataset_type.columns) == 0
-    assert lt.structured_dataset_type.format == "csv"
+        assert res.outputs()[0].format == "parquet"
 
 
 class MyDF(pd.DataFrame): ...
 
 
-def test_retrieving():
-    assert DataFrameTransformerEngine.get_encoder(pd.DataFrame, "file", PARQUET) is not None
-    # Asking for a generic means you're okay with any one registered for that
-    # type assuming there's just one.
-    assert DataFrameTransformerEngine.get_encoder(pd.DataFrame, "file", "") is DataFrameTransformerEngine.get_encoder(
-        pd.DataFrame, "file", PARQUET
-    )
-
-    class TempEncoder(DataFrameEncoder):
-        def __init__(self, protocol):
-            super().__init__(MyDF, protocol)
-
-        def encode(self): ...
-
-    DataFrameTransformerEngine.register(TempEncoder("gs"), default_for_type=False)
-    with pytest.raises(ValueError):
-        DataFrameTransformerEngine.register(TempEncoder("gs://"), default_for_type=False)
-
-    with pytest.raises(ValueError, match="Use None instead"):
-        e = TempEncoder("")
-        e._protocol = ""
-        DataFrameTransformerEngine.register(e)
-
-    class TempEncoder:
-        pass
-
-    with pytest.raises(TypeError, match="We don't support this type of handler"):
-        DataFrameTransformerEngine.register(TempEncoder, default_for_type=False)
-
-
 @pytest.mark.asyncio
-async def test_to_literal(ctx_with_test_raw_data_path):
-    lt = TypeEngine.to_literal_type(pd.DataFrame)
-    df = generate_pandas()
-
-    fdt = DataFrameTransformerEngine()
-
-    lit = await fdt.to_literal(df, python_type=pd.DataFrame, expected=lt)
-    assert lit.scalar.structured_dataset.metadata.structured_dataset_type.format == PARQUET
-    assert lit.scalar.structured_dataset.metadata.structured_dataset_type.format == PARQUET
-
-    sd_with_literal_and_df = DataFrame(df)
-    sd_with_literal_and_df._literal_sd = lit
-
-    with pytest.raises(ValueError, match="Shouldn't have specified both literal"):
-        await fdt.to_literal(sd_with_literal_and_df, python_type=DataFrame, expected=lt)
-
-    sd_with_nothing = DataFrame()
-    with pytest.raises(ValueError, match="If dataframe is not specified"):
-        await fdt.to_literal(sd_with_nothing, python_type=DataFrame, expected=lt)
-
-    sd_with_uri = DataFrame(uri="s3://some/extant/df.parquet")
-
-    lt = TypeEngine.to_literal_type(typing.Annotated[DataFrame, {}, "new-df-format"])
-    lit = await fdt.to_literal(sd_with_uri, python_type=DataFrame, expected=lt)
-    assert lit.scalar.structured_dataset.uri == "s3://some/extant/df.parquet"
-    assert lit.scalar.structured_dataset.metadata.structured_dataset_type.format == "new-df-format"
-
-
-@pytest.mark.asyncio
-async def test_fill_in_literal_type():
+async def test_fill_in_literal_type(ctx_with_test_raw_data_path):
     class TempEncoder(DataFrameEncoder):
         def __init__(self, fmt: str):
             super().__init__(MyDF, "tmpfs://", supported_format=fmt)
@@ -269,7 +142,7 @@ async def test_fill_in_literal_type():
     assert lt.structured_dataset_type.format == ""
 
     fdt = DataFrameTransformerEngine()
-    sd = DataFrame(val=MyDF())
+    sd = DataFrame.from_df(val=MyDF())
     literal = await fdt.to_literal(sd, MyDF, lt)
     # Test that the literal type is filled in even though the encode function
     # above doesn't do it.
@@ -307,14 +180,14 @@ def test_slash_register():
 
 @pytest.mark.asyncio
 async def test_sd():
-    sd = DataFrame(val="hi")
+    sd = DataFrame.from_df(val="hi")
     sd.uri = "my uri"
-    assert sd.file_format == ""
+    assert sd.format == ""
 
     with pytest.raises(ValueError, match="No dataframe type set"):
         await sd.all()
 
-    with pytest.raises(ValueError, match="No dataframe type set."):
+    with pytest.raises(ValueError, match=r"No dataframe type set\."):
         await sd.iter()
 
     class MockPandasDecodingHandlers(DataFrameDecoder):
@@ -335,8 +208,12 @@ async def test_sd():
     )
     assert isinstance(await sd.open(pd.DataFrame).iter(), typing.AsyncGenerator)
 
-    with pytest.raises(TypeError, match="object async_generator can't be used"):
-        await sd.open(pd.DataFrame).all()
+    if sys.version_info < (3, 14):
+        with pytest.raises(TypeError, match="object async_generator can't be used"):
+            await sd.open(pd.DataFrame).all()
+    else:
+        with pytest.raises(TypeError, match="'async_generator' object can't be awaited"):
+            await sd.open(pd.DataFrame).all()
 
     class MockPandasDecodingHandlers(DataFrameDecoder):
         async def decode(
@@ -452,12 +329,12 @@ async def test_format_correct(ctx_with_test_raw_data_path):
     assert df_literal_type.structured_dataset_type.columns[1].literal_type.simple is not None
     assert df_literal_type.structured_dataset_type.format == "avro"
 
-    sd = annotated_sd_type(df)
+    sd = annotated_sd_type.from_df(val=df)
     with pytest.raises(ValueError, match="Failed to find a handler"):
         await TypeEngine.to_literal(sd, python_type=annotated_sd_type, expected=df_literal_type)
 
     DataFrameTransformerEngine.register(TempEncoder(), default_for_type=False)
-    sd2 = annotated_sd_type(df)
+    sd2 = annotated_sd_type.from_df(val=df)
     sd_literal = await TypeEngine.to_literal(sd2, python_type=annotated_sd_type, expected=df_literal_type)
     assert sd_literal.scalar.structured_dataset.metadata.structured_dataset_type.format == "avro"
 
@@ -465,11 +342,11 @@ async def test_format_correct(ctx_with_test_raw_data_path):
 
     @env.task
     async def t1() -> typing.Annotated[DataFrame, "avro"]:
-        return DataFrame(val=df)
+        return DataFrame.from_df(val=df)
 
     # pr: this test doesn't work right now, because calling the task just calls the function.
     # res = await t1()
-    # assert res.file_format == "avro"
+    # assert res.format == "avro"
 
 
 def test_protocol_detection(ctx_with_test_raw_data_path):
@@ -552,7 +429,7 @@ async def test_reregister_encoder(ctx_with_test_raw_data_path):
     )
     TypeEngine.lazy_import_transformers()
 
-    sd = DataFrame(val=pd.DataFrame({"a": [1, 2], "b": [3, 4]}), uri="bq://blah", file_format="bq")
+    sd = DataFrame.from_df(val=pd.DataFrame({"a": [1, 2], "b": [3, 4]}), uri="bq://blah")
 
     df_literal_type = TypeEngine.to_literal_type(pd.DataFrame)
 
@@ -619,7 +496,7 @@ async def test_read_sd_from_local_uri(local_tmp_pqt_file, ctx_with_test_raw_data
 
     @env.task
     async def read_sd_from_uri(uri: str) -> pd.DataFrame:
-        sd = DataFrame(uri=uri, file_format="parquet")
+        sd = DataFrame.from_existing_remote(uri, format="parquet")
         df = await sd.open(pd.DataFrame).all()
 
         return df
@@ -639,9 +516,9 @@ async def test_read_sd_from_local_uri(local_tmp_pqt_file, ctx_with_test_raw_data
 
 @pytest.mark.asyncio
 @mock.patch("flyte.storage._remote_fs.RemoteFSPathResolver")
-@mock.patch("flyte.io.DataFrameTransformerEngine.get_encoder")
-async def test_modify_literal_uris_call(mock_get_encoder, mock_resolver):
-    sd = DataFrame(val=pd.DataFrame({"a": [1, 2], "b": [3, 4]}), uri="bq://blah", file_format="bq")
+@mock.patch("flyte.io.extend.DataFrameTransformerEngine.get_encoder")
+async def test_modify_literal_uris_call(mock_get_encoder, mock_resolver, ctx_with_test_raw_data_path):
+    sd = DataFrame.from_df(val=pd.DataFrame({"a": [1, 2], "b": [3, 4]}), uri="bq://blah")
 
     def mock_resolve_remote_path(flyte_uri: str) -> typing.Optional[str]:
         if flyte_uri == "bq://blah":
@@ -688,3 +565,167 @@ def test_schema():
 
     ss = BM.model_json_schema()
     assert json.dumps(ss, indent=2)
+
+
+def test_retrieving():
+    assert DataFrameTransformerEngine.get_encoder(pd.DataFrame, "file", PARQUET) is not None
+    # Asking for a generic means you're okay with any one registered for that
+    # type assuming there's just one.
+    assert DataFrameTransformerEngine.get_encoder(pd.DataFrame, "file", "") is DataFrameTransformerEngine.get_encoder(
+        pd.DataFrame, "file", PARQUET
+    )
+
+    class TempEncoder(DataFrameEncoder):
+        def __init__(self, protocol):
+            super().__init__(MyDF, protocol)
+
+        def encode(self): ...
+
+    DataFrameTransformerEngine.register(TempEncoder("gs"), default_for_type=False)
+    with pytest.raises(ValueError):
+        DataFrameTransformerEngine.register(TempEncoder("gs://"), default_for_type=False)
+
+    with pytest.raises(ValueError, match="Use None instead"):
+        e = TempEncoder("")
+        e._protocol = ""
+        DataFrameTransformerEngine.register(e)
+
+    class TempEncoder:
+        pass
+
+    with pytest.raises(TypeError, match="We don't support this type of handler"):
+        DataFrameTransformerEngine.register(TempEncoder, default_for_type=False)
+
+
+# Tests for lazy_uploader functionality
+
+
+@pytest.mark.asyncio
+async def test_dataframe_from_local_creates_lazy_uploader_without_raw_data_context():
+    """Test that DataFrame.from_local creates a lazy_uploader when there's no raw_data context."""
+    flyte.init()
+
+    test_df = generate_pandas()
+    fdf = await DataFrame.from_local(test_df)
+
+    # The dataframe should have a lazy_uploader set
+    assert fdf.lazy_uploader is not None
+
+
+@pytest.mark.asyncio
+async def test_dataframe_from_local_sync_creates_lazy_uploader_without_raw_data_context():
+    """Test that DataFrame.from_local_sync creates a lazy_uploader when there's no raw_data context."""
+    flyte.init()
+
+    test_df = generate_pandas()
+    fdf = DataFrame.from_local_sync(test_df)
+
+    # The dataframe should have a lazy_uploader set
+    assert fdf.lazy_uploader is not None
+
+
+@pytest.mark.asyncio
+async def test_dataframe_lazy_uploader_returns_df_in_local_mode():
+    """Test that lazy_uploader returns the original dataframe when in local mode."""
+    from flyte._run import _run_mode_var
+
+    flyte.init()
+    _run_mode_var.set("local")
+
+    try:
+        test_df = generate_pandas()
+        fdf = await DataFrame.from_local(test_df)
+        assert fdf.lazy_uploader is not None
+
+        # When we call lazy_uploader in local mode, it should return the original dataframe
+        result = await fdf.lazy_uploader()
+        pd.testing.assert_frame_equal(result, test_df)
+    finally:
+        _run_mode_var.set(None)
+
+
+@pytest.mark.asyncio
+async def test_dataframe_with_lazy_uploader_in_local_mode_returns_original_df():
+    """Test that DataFrame lazy_uploader in local mode returns the original dataframe."""
+    from flyte._run import _run_mode_var
+
+    # Note: We don't use ctx_with_test_raw_data_path here because we want the DataFrame
+    # to create a lazy_uploader (which happens when there's no raw_data context)
+    flyte.init()
+    _run_mode_var.set("local")
+
+    try:
+        test_df = generate_pandas()
+        fdf = await DataFrame.from_local(test_df)
+        assert fdf.lazy_uploader is not None
+
+        # In local mode, lazy_uploader should return the original dataframe
+        result = await fdf.lazy_uploader()
+        pd.testing.assert_frame_equal(result, test_df)
+    finally:
+        _run_mode_var.set(None)
+
+
+@pytest.mark.asyncio
+async def test_dataframe_without_lazy_uploader_uses_existing_uri():
+    """Test that DataFrame without lazy_uploader uses the existing URI in to_literal."""
+    flyte.init()
+
+    # Create a DataFrame with an existing URI (no lazy_uploader)
+    sd = DataFrame.from_existing_remote("s3://bucket/existing_dataframe.parquet", format="parquet")
+    assert sd.lazy_uploader is None
+
+    fdt = DataFrameTransformerEngine()
+    lt = TypeEngine.to_literal_type(DataFrame)
+    lit = await fdt.to_literal(sd, python_type=DataFrame, expected=lt)
+
+    # The literal should contain the original remote path
+    assert lit.scalar.structured_dataset.uri == "s3://bucket/existing_dataframe.parquet"
+
+
+@pytest.mark.asyncio
+async def test_dataframe_lazy_uploader_property_getter_setter():
+    """Test that the lazy_uploader property getter and setter work correctly."""
+    flyte.init()
+
+    # Create a DataFrame
+    test_df = generate_pandas()
+    fdf = DataFrame.from_df(val=test_df)
+
+    # Initially should be None (created via from_df, not from_local)
+    # Note: from_df may or may not set lazy_uploader depending on context
+    # Let's test the getter/setter directly
+    async def custom_uploader():
+        return test_df
+
+    # Set the lazy_uploader
+    fdf.lazy_uploader = custom_uploader
+
+    # Get the lazy_uploader
+    assert fdf.lazy_uploader is custom_uploader
+
+
+@pytest.mark.asyncio
+async def test_dataframe_local_mode_end_to_end(ctx_with_test_raw_data_path):
+    """Test DataFrame end-to-end in local mode with flyte.run."""
+    from flyte._run import _run_mode_var
+
+    await flyte.init.aio()
+    _run_mode_var.set("local")
+
+    try:
+        env = flyte.TaskEnvironment(name="test-df-local-mode")
+
+        @env.task
+        async def process_dataframe(df: pd.DataFrame) -> int:
+            return len(df)
+
+        test_df = generate_pandas()
+        fdf = await DataFrame.from_local(test_df)
+
+        run = await flyte.with_runcontext(mode="local").run.aio(process_dataframe, df=fdf)
+        await run.wait.aio()
+        outputs = await run.outputs.aio()
+        assert outputs[0] == 2  # generate_pandas() creates a 2-row dataframe
+    finally:
+        _run_mode_var.set(None)

@@ -3,7 +3,7 @@
 # /// script
 # dependencies = [
 #    "polars",
-#    "flyte>=0.2.0b12"
+#    "flyte"
 # ]
 # ///
 
@@ -16,8 +16,7 @@ env = flyte.TaskEnvironment(
     image=flyte.Image.from_uv_script(
         __file__,
         name="flyte",
-        registry="ghcr.io/<your-username>",
-        arch=("linux/amd64", "linux/arm64"),
+        registry="ghcr.io/flyteorg",
     ).with_apt_packages("ca-certificates"),
 )
 
@@ -41,8 +40,8 @@ async def workflow():
 
 
 if __name__ == "__main__":
-    flyte.init_from_config("config.yaml")
+    flyte.init_from_config()
     run = flyte.run(workflow)
     print(run.name)
     print(run.url)
-    run.wait(run)
+    run.wait()

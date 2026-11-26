@@ -1,13 +1,15 @@
 """Manages an async event loop on another thread. Developers should only require to call
 sync to use the managed loop:
 
-from flytekit.tools.asyn import run_sync
+from flyte._utils.asyn import run_sync
 
 async def async_add(a: int, b: int) -> int:
     return a + b
 
 result = run_sync(async_add, a=10, b=12)
 """
+
+from __future__ import annotations
 
 import asyncio
 import atexit
@@ -28,14 +30,14 @@ P = ParamSpec("P")
 
 @contextmanager
 def _selector_policy():
-    original_policy = asyncio.get_event_loop_policy()
+    original_policy = asyncio.get_event_loop_policy()  # ty: ignore[deprecated]  # kept until 3.16 drops the API
     try:
         if os.name == "nt" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
         yield
     finally:
-        asyncio.set_event_loop_policy(original_policy)
+        asyncio.set_event_loop_policy(original_policy)  # ty: ignore[deprecated]  # kept until 3.16 drops the API
 
 
 class _TaskRunner:
@@ -88,7 +90,7 @@ class _TaskRunner:
 
 
 class _AsyncLoopManager:
-    def __init__(self):
+    def __init__(self: _AsyncLoopManager):
         self._runner_map: dict[str, _TaskRunner] = {}
 
     def run_sync(self, coro_func: Callable[..., Awaitable[T]], *args, **kwargs) -> T:

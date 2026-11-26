@@ -68,7 +68,7 @@ async def test_dataclass():
     res = await wf()
     assert res.region == "us-west-3"
     res = flyte.run(wf)
-    assert res.outputs().region == "us-west-3"
+    assert res.outputs()[0].region == "us-west-3"
 
 
 def test_dataclass_assert_works_for_annotated():
@@ -140,10 +140,10 @@ async def test_pure_dataclasses_with_python_types():
     DataclassTransformer().assert_type(DCWithOptional, dc2)
 
     o1 = flyte.run(t1)
-    dc1 = o1.outputs()
+    dc1 = o1.outputs()[0]
 
     o2 = flyte.run(t2)
-    dc2 = o2.outputs()
+    dc2 = o2.outputs()[0]
 
     assert dc1 == output
     assert dc2.string is None
@@ -223,7 +223,7 @@ async def test_pure_dataclasses_with_flyte_types(local_dummy_txt_file, local_dum
 
     @env.task
     async def generate_sd() -> DataFrame:
-        return DataFrame(uri="s3://my-s3-bucket/data/test_sd", file_format="parquet")
+        return DataFrame.from_existing_remote("s3://my-s3-bucket/data/test_sd", format="parquet")
 
     @env.task
     async def create_local_dir(path: str) -> Dir:
@@ -294,7 +294,7 @@ async def test_pure_dataclasses_with_flyte_types(local_dummy_txt_file, local_dum
         return await get_empty_nested_type()
 
     nested_flyte_types = flyte.run(nested_dc_wf, txt_path=local_dummy_txt_file, dir_path=local_dummy_directory)
-    DataclassTransformer().assert_type(NestedFlyteTypes, nested_flyte_types.outputs())
+    DataclassTransformer().assert_type(NestedFlyteTypes, nested_flyte_types.outputs()[0])
 
     empty_nested_flyte_types = await empty_nested_dc_wf()
     DataclassTransformer().assert_type(NestedFlyteTypes, empty_nested_flyte_types)
@@ -352,9 +352,9 @@ async def test_mashumaro_dataclasses_json_mixin_with_python_types():
     )
 
     o1 = flyte.run(t1)
-    dc1 = o1.outputs()
+    dc1 = o1.outputs()[0]
     o2 = flyte.run(t2)
-    dc2 = o2.outputs()
+    dc2 = o2.outputs()[0]
 
     assert dc1 == output
     assert dc2.string is None
@@ -396,10 +396,10 @@ async def test_ret_unions():
     assert dc.my_float == 3.14
 
     o = flyte.run(make_union_wf, a=15)
-    dc = o.outputs()
+    dc = o.outputs()[0]
     assert dc.my_string == "hello"
     o = flyte.run(make_union_wf, a=5)
-    dc = o.outputs()
+    dc = o.outputs()[0]
     assert dc.my_float == 3.14
 
 
@@ -565,9 +565,9 @@ async def test_pure_frozen_dataclasses_with_python_types():
     DataclassTransformer().assert_type(DCWithOptional, dc2)
 
     o1 = flyte.run(t1)
-    dc1 = o1.outputs()
+    dc1 = o1.outputs()[0]
     o2 = flyte.run(t2)
-    dc2 = o2.outputs()
+    dc2 = o2.outputs()[0]
 
     assert dc1 == output
     assert dc2.string is None
@@ -580,7 +580,7 @@ async def test_pure_frozen_dataclasses_with_python_types():
 @pytest.mark.asyncio
 @mock.patch("flyte.storage._remote_fs.RemoteFSPathResolver")
 async def test_modify_literal_uris_call(mock_resolver, ctx_with_test_raw_data_path):
-    sd = DataFrame(val=pd.DataFrame({"a": [1, 2], "b": [3, 4]}))
+    sd = DataFrame.from_df(val=pd.DataFrame({"a": [1, 2], "b": [3, 4]}))
 
     @dataclass
     class DC1:
@@ -602,3 +602,37 @@ async def test_modify_literal_uris_call(mock_resolver, ctx_with_test_raw_data_pa
 
     bm_revived = await TypeEngine.to_python_value(lit, DC1)
     assert bm_revived.s.literal.uri == "/my/replaced/val"
+
+
+@pytest.mark.asyncio
+async def test_file_in_dataclassjsonmixin():
+    # There's an equality check below, but ordering might be off so override to compare correctly.
+    @dataclass(eq=False)
+    class TestStruct(DataClassJSONMixin):
+        b: File
+
+        __hash__ = None  # Explicit hashing disabled
+
+        def __eq__(self, other):
+            return self.b == other.b
+
+    tf = DataclassTransformer()
+    lt = tf.get_literal_type(TestStruct)
+    assert lt.HasField("metadata")
+
+
+def test_dataclass_json_schema_built_once_per_type():
+    import mashumaro.jsonschema
+
+    @dataclass
+    class Cfg:
+        a: int = 1
+        b: str = "x"
+
+    with mock.patch.object(
+        mashumaro.jsonschema, "build_json_schema", wraps=mashumaro.jsonschema.build_json_schema
+    ) as spy:
+        first = TypeEngine.to_literal_type(Cfg)
+        for _ in range(5):
+            assert TypeEngine.to_literal_type(Cfg) == first
+    assert spy.call_count == 1

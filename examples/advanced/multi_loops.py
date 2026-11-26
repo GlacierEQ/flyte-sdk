@@ -5,7 +5,7 @@ import flyte
 import flyte.errors
 
 env = flyte.TaskEnvironment(
-    "multi_loops",
+    "memory_override_for_loops_1",
     resources=flyte.Resources(cpu=1, memory="400Mi"),
     cache="disable",
 )
@@ -35,13 +35,16 @@ async def retry_with_more_mem(x: int) -> int:
         i = 0
         while i < len(MEM_OVERRIDES):
             try:
-                return await memory_hogger.override(resources=flyte.Resources(cpu=1, memory=MEM_OVERRIDES[i]))(x)
+                return await memory_hogger.override(
+                    cache="disable", resources=flyte.Resources(cpu=1, memory=MEM_OVERRIDES[i])
+                )(x)
             except flyte.errors.OOMError as e:
                 print(f"OOMError encountered: {e}, retrying with more memory")
                 i += 1
                 if i >= len(MEM_OVERRIDES):
                     print("No more memory overrides available, giving up")
                     raise e
+    raise RuntimeError("Unreachable: memory overrides exhausted")
 
 
 @env.task
@@ -54,16 +57,18 @@ async def main(n: int) -> List[int]:
         coros.append(retry_with_more_mem(i))
     result = await asyncio.gather(*coros, return_exceptions=True)
 
+    vals: List[int] = []
     for res in result:
-        if isinstance(res, Exception):
+        if isinstance(res, BaseException):
             print(f"Error encountered: {res}")
             raise res
-    return result
+        vals.append(res)
+    return vals
 
 
 if __name__ == "__main__":
-    flyte.init_from_config("../../config.yaml")
+    flyte.init_from_config()
     run = flyte.run(main, n=3)
     print(run.name)
     print(run.url)
-    run.wait(run)
+    run.wait()

@@ -4,14 +4,21 @@ import asyncio
 from asyncio import Queue
 from typing import AsyncIterator, Callable, Dict, Optional, Tuple, cast
 
-import grpc.aio
+from connectrpc.code import Code
+from connectrpc.errors import ConnectError
+from flyteidl2.actions import actions_service_pb2
+from flyteidl2.common import identifier_pb2, phase_pb2
+from flyteidl2.workflow import state_service_pb2
 
 from flyte._logging import log, logger
-from flyte._protos.common import identifier_pb2
-from flyte._protos.workflow import run_definition_pb2, state_service_pb2
+from flyte._utils.helpers import action_phase_name, jittered
 
-from ._action import Action
-from ._service_protocol import StateService
+from ._action import TERMINAL_PHASES, Action
+from ._service_protocol import ActionsService, StateService
+
+
+class _WatchIdleError(Exception):
+    """A synced watch delivered nothing within the idle timeout."""
 
 
 class ActionCache:
@@ -25,6 +32,8 @@ class ActionCache:
         self._cache: Dict[str, Action] = {}
         # Completion events for actions
         self._completion_events: Dict[str, asyncio.Event] = {}
+        # Ready events: set on an action's first address, or when it goes terminal without one
+        self._ready_events: Dict[str, asyncio.Event] = {}
         # Lock for coroutine safety
         self._lock = asyncio.Lock()
         # Parent action name
@@ -39,14 +48,13 @@ class ActionCache:
         """
         Add an action to the cache if it doesn't exist. This is invoked by the watch.
         """
-        logger.debug(f"Observing phase {run_definition_pb2.Phase.Name(state.phase)} for {state.action_id.name}")
+        logger.debug(f"Observing phase {action_phase_name(state.phase)} for {state.action_id.name}")
         if state.output_uri:
             logger.debug(f"Output URI: {state.output_uri}")
-        else:
-            logger.warning(
-                f"{state.action_id.name} has no output URI, in phase {run_definition_pb2.Phase.Name(state.phase)}"
-            )
-        if state.phase == run_definition_pb2.Phase.PHASE_FAILED:
+        elif state.phase in TERMINAL_PHASES:
+            # Non-terminal updates (an action publishing its address) never carry outputs.
+            logger.warning(f"{state.action_id.name} has no output URI, in phase {action_phase_name(state.phase)}")
+        if state.phase == phase_pb2.ACTION_PHASE_FAILED:
             logger.error(
                 f"Action {state.action_id.name} failed with error (msg):"
                 f" [{state.error if state.HasField('error') else None}]"
@@ -69,6 +77,8 @@ class ActionCache:
                 self._cache[action.name] = action
             if action.name not in self._completion_events:
                 self._completion_events[action.name] = asyncio.Event()
+            if action.name not in self._ready_events:
+                self._ready_events[action.name] = asyncio.Event()
             return self._cache[action.name]
 
     async def get(self, name: str) -> Action | None:
@@ -79,6 +89,11 @@ class ActionCache:
     async def remove(self, name: str) -> Action | None:
         """Remove an action from the cache"""
         async with self._lock:
+            self._completion_events.pop(name, None)
+            ready = self._ready_events.pop(name, None)
+            if ready:
+                # Wake a ready waiter rather than strand it.
+                ready.set()
             return self._cache.pop(name, None)
 
     async def wait_for_completion(self, name: str) -> bool:
@@ -89,18 +104,37 @@ class ActionCache:
             event = self._completion_events[name]
         return await event.wait()
 
+    async def wait_for_ready(self, name: str) -> bool:
+        """Wait for an action to have an address, or to go terminal without one"""
+        async with self._lock:
+            if name not in self._ready_events:
+                return False
+            event = self._ready_events[name]
+        return await event.wait()
+
     async def fire_all_completion_events(self):
         """Fire all completion events"""
         async with self._lock:
             for name, event in self._completion_events.items():
                 event.set()
             self._completion_events.clear()
+            for event in self._ready_events.values():
+                event.set()
+            self._ready_events.clear()
+
+    async def fire_ready_event(self, name: str):
+        """Fire a ready event for an action"""
+        async with self._lock:
+            if name in self._ready_events:
+                self._ready_events[name].set()
 
     async def fire_completion_event(self, name: str):
-        """Fire a completion event for an action"""
+        """Fire a completion event for an action. A terminal action is also done waiting to be ready."""
         async with self._lock:
             if name in self._completion_events:
                 self._completion_events[name].set()
+            if name in self._ready_events:
+                self._ready_events[name].set()
 
     async def count_started_pending_terminal_actions(self) -> Tuple[int, int, int]:
         """
@@ -132,20 +166,30 @@ class Informer:
         parent_action_name: str,
         shared_queue: Queue,
         client: Optional[StateService] = None,
-        watch_backoff_interval_sec: float = 1.0,
+        actions_client: Optional[ActionsService] = None,
+        min_watch_backoff: float = 1.0,
+        max_watch_backoff: float = 30.0,
         watch_conn_timeout_sec: float = 5.0,
+        # Consecutive failures; ~20+ min at the 30s backoff cap, same rationale as max_system_retries.
+        max_watch_retries: int = 40,
+        # Reconnect a synced watch silent this long; keep it well under the executor's TaskAction GC TTL.
+        watch_idle_timeout_sec: Optional[float] = 300.0,
     ):
         self.name = self.mkname(run_name=run_id.name, parent_action_name=parent_action_name)
         self.parent_action_name = parent_action_name
         self._run_id = run_id
         self._client = client
+        self._actions_client = actions_client
         self._action_cache = ActionCache(parent_action_name)
         self._shared_queue = shared_queue
         self._running = False
         self._watch_task: asyncio.Task | None = None
         self._ready = asyncio.Event()
-        self._watch_backoff_interval_sec = watch_backoff_interval_sec
+        self._min_watch_backoff = min_watch_backoff
+        self._max_watch_backoff = max_watch_backoff
         self._watch_conn_timeout_sec = watch_conn_timeout_sec
+        self._max_watch_retries = max_watch_retries
+        self._watch_idle_timeout_sec = watch_idle_timeout_sec
 
     @classmethod
     def mkname(cls, *, run_name: str, parent_action_name: str) -> str:
@@ -168,8 +212,12 @@ class Informer:
     async def wait_for_cache_sync(self, timeout: Optional[float] = None) -> bool:
         """
         Wait for the informer to be ready. In the case of a timeout, it will return False.
-        :param timeout: float time to wait for
-        :return: bool
+
+        Args:
+            timeout: float time to wait for
+
+        Returns:
+            bool
         """
         try:
             await asyncio.wait_for(self._ready.wait(), timeout=timeout)
@@ -177,6 +225,14 @@ class Informer:
         except asyncio.TimeoutError:
             logger.error(f"Informer cache sync timed out, for {self.name}")
             return False
+
+    async def wait_for_action_ready(self, name: str) -> bool:
+        """Wait for an action to have an address, or to go terminal"""
+        return await self._action_cache.wait_for_ready(name)
+
+    async def fire_ready_event(self, name: str):
+        """Fire a ready event for an action"""
+        await self._action_cache.fire_ready_event(name)
 
     async def wait_for_action_completion(self, name: str) -> bool:
         """Wait for an action to complete"""
@@ -211,25 +267,49 @@ class Informer:
         """
         # sentinel = False
         retries = 0
-        max_retries = 5
-        last_exc = None
+        last_exc: Exception | None = None
         while self._running:
-            if retries >= max_retries:
-                logger.error(f"Informer watch failure retries crossed threshold {retries}/{max_retries}, exiting!")
-                raise last_exc
-            try:
-                watcher = self._client.Watch(
-                    state_service_pb2.WatchRequest(
-                        parent_action_id=identifier_pb2.ActionIdentifier(
-                            name=self.parent_action_name,
-                            run=self._run_id,
-                        ),
-                    ),
-                    wait_for_ready=True,
+            if retries >= self._max_watch_retries:
+                logger.error(
+                    f"Informer watch failure retries crossed threshold {retries}/{self._max_watch_retries}, exiting!"
                 )
-                resp: state_service_pb2.WatchResponse
-                async for resp in watcher:
+                raise cast(Exception, last_exc)
+            try:
+                if retries >= 1:
+                    logger.warning(f"Informer watch retrying, attempt {retries}/{self._max_watch_retries}")
+                parent_action_id = identifier_pb2.ActionIdentifier(
+                    name=self.parent_action_name,
+                    run=self._run_id,
+                )
+                headers = {
+                    "x-actions-project": self._run_id.project,
+                    "x-actions-domain": self._run_id.domain,
+                    "x-actions-run": self._run_id.name,
+                    "x-actions-parent-action": self.parent_action_name,
+                }
+                if self._actions_client:
+                    watcher = self._actions_client.watch_for_updates(
+                        actions_service_pb2.WatchForUpdatesRequest(
+                            parent_action_id=parent_action_id,
+                        ),
+                        headers=headers,
+                    )
+                else:
+                    watcher = cast(StateService, self._client).watch(
+                        state_service_pb2.WatchRequest(
+                            parent_action_id=parent_action_id,
+                        ),
+                    )
+                async for resp in self._with_idle_timeout(cast(AsyncIterator, watcher)):
                     retries = 0
+                    if resp is None:
+                        # gRPC deserialization failure: _transform() caught an
+                        # exception and returned None instead of raising.  Skip
+                        # the message so the watch loop stays alive and can
+                        # receive subsequent updates rather than crashing into
+                        # the retry/backoff path.
+                        logger.warning(f"Received None (deserialization failure) from watcher {self.name}, skipping")
+                        continue
                     if resp.control_message is not None and resp.control_message.sentinel:
                         logger.info(f"Received Sentinel, for run {self.name}")
                         await self._set_ready()
@@ -240,19 +320,48 @@ class Informer:
             except asyncio.CancelledError:
                 logger.info(f"Watch cancelled: {self.name}")
                 return
+            except _WatchIdleError:
+                # Not a failure: reconnect at once and let the snapshot re-sync the children.
+                logger.info(f"Watch for {self.name} idle for {self._watch_idle_timeout_sec}s, reconnecting")
+                continue
             except asyncio.TimeoutError as e:
-                logger.error(f"Watch timeout: {self.name}", exc_info=e)
+                logger.error(f"Watch timeout: {self.name}, {e}", exc_info=False)
                 last_exc = e
                 retries += 1
-            except grpc.aio.AioRpcError as e:
-                logger.exception(f"RPC error: {self.name}", exc_info=e)
+            except ConnectError as e:
+                # CANCELED is how our own stop() ends the stream, but also how a
+                # server or a proxy reports a stream it dropped (a connection
+                # reset under it). Only the first ends the watch; the second is
+                # transient, and a new watch replays the children's state.
+                if e.code == Code.CANCELED and not self._running:
+                    logger.info(f"Watch cancelled: {self.name}")
+                    return
+                logger.error(f"RPC error: {self.name}, {e}", exc_info=False)
                 last_exc = e
                 retries += 1
             except Exception as e:
                 logger.exception(f"Watch error: {self.name}", exc_info=e)
                 last_exc = e
                 retries += 1
-            await asyncio.sleep(self._watch_backoff_interval_sec)
+            backoff = jittered(min(self._min_watch_backoff * (2 ** min(retries, 20)), self._max_watch_backoff))
+            logger.warning(f"Watch for {self.name} failed, retrying in {backoff:.2f} seconds...")
+            await asyncio.sleep(backoff)
+
+    async def _with_idle_timeout(self, watcher: AsyncIterator) -> AsyncIterator:
+        """Yields the watch's responses, raising _WatchIdleError once synced if none arrives in time."""
+        stream = watcher.__aiter__()
+        synced = False
+        while True:
+            timeout = self._watch_idle_timeout_sec if synced else None
+            try:
+                resp = await asyncio.wait_for(stream.__anext__(), timeout=timeout)
+            except StopAsyncIteration:
+                return
+            except asyncio.TimeoutError:
+                raise _WatchIdleError from None
+            if resp is not None and resp.control_message is not None and resp.control_message.sentinel:
+                synced = True
+            yield resp
 
     @log
     async def start(self, timeout: Optional[float] = None) -> asyncio.Task:
@@ -261,7 +370,7 @@ class Informer:
             logger.warning("Informer already running")
             return cast(asyncio.Task, self._watch_task)
         self._running = True
-        self._watch_task = asyncio.create_task(self.watch())
+        self._watch_task = asyncio.create_task(self.watch(), name=f"InformerWatch-{self.parent_action_name}")
         await self.wait_for_cache_sync(timeout=timeout)
         return self._watch_task
 
@@ -297,16 +406,22 @@ class InformerCache:
         state_service: StateService,
         fn: Callable[[asyncio.Task], None],
         timeout: Optional[float] = None,
+        actions_service: Optional[ActionsService] = None,
     ) -> Informer:
         """
         Start and add a new informer to the cache
-        :param run_id: Run ID
-        :param parent_action_name: Parent action name
-        :param shared_queue: Shared queue
-        :param state_service: State service
-        :param fn: Callback function to be called when the informer is done
-        :param timeout: Timeout for the informer to be ready
-        :return: Tuple of informer and a boolean indicating if it was created. True if created, false if already exists.
+
+        Args:
+            run_id: Run ID
+            parent_action_name: Parent action name
+            shared_queue: Shared queue
+            state_service: State service
+            fn: Callback function to be called when the informer is done
+            timeout: Timeout for the informer to be ready
+            actions_service: Unified actions service (replaces state_service when available)
+
+        Returns:
+            Tuple of informer and a boolean indicating if it was created. True if created, false if already exists.
         """
         name = Informer.mkname(run_name=run_id.name, parent_action_name=parent_action_name)
         async with self._lock:
@@ -317,6 +432,7 @@ class InformerCache:
                 parent_action_name=parent_action_name,
                 shared_queue=shared_queue,
                 client=state_service,
+                actions_client=actions_service,
             )
             self._cache[informer.name] = informer
             # TODO This is a potential perf problem for large number of informers.
@@ -364,7 +480,7 @@ class InformerCache:
         """Stop all informers and remove them from the cache"""
         async with self._lock:
             while self._cache:
-                name, informer = self._cache.popitem()
+                _name, informer = self._cache.popitem()
                 try:
                     await informer.stop()
                 except asyncio.CancelledError:

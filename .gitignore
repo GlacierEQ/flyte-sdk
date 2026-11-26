@@ -1,3 +1,7 @@
+*.parquet
+.flyte
+maint_tools/copy_pb_python_from_cloud.py
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -11,6 +15,7 @@ __pycache__/
 build/
 develop-eggs/
 dist/
+dist-plugins/
 downloads/
 eggs/
 .eggs/
@@ -186,3 +191,9 @@ examples/local_debug.ipynb
 examples/remote_example.py
 config.yaml
 .claude/
+tests/flyte/internal/bin/flyte-inputs.json
+tests/flyte/internal/bin/flyte-parameters.json
+.cargo/
+.run/
+.flyteignore
+

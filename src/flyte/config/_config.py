@@ -13,7 +13,7 @@ from flyte._logging import logger
 from flyte.config import _internal
 from flyte.config._reader import ConfigFile, get_config_file, read_file_if_exists
 
-_all__ = ["ConfigFile", "PlatformConfig", "TaskConfig", "ImageConfig"]
+__all__ = ["ConfigFile", "ImageConfig", "PlatformConfig", "TaskConfig"]
 
 if TYPE_CHECKING:
     from flyte.remote._client.auth import AuthType
@@ -25,21 +25,23 @@ class PlatformConfig(object):
     """
     This object contains the settings to talk to a Flyte backend (the DNS location of your Admin server basically).
 
-    :param endpoint: DNS for Flyte backend
-    :param insecure: Whether or not to use SSL
-    :param insecure_skip_verify: Whether to skip SSL certificate verification
-    :param console_endpoint: endpoint for console if different from Flyte backend
-    :param command: This command is executed to return a token using an external process
-    :param proxy_command: This command is executed to return a token for proxy authorization using an external process
-    :param client_id: This is the public identifier for the app which handles authorization for a Flyte deployment.
-      More details here: https://www.oauth.com/oauth2-servers/client-registration/client-id-secret/.
-    :param client_credentials_secret: Used for service auth, which is automatically called during pyflyte. This will
-      allow the Flyte engine to read the password directly from the environment variable. Note that this is
-      less secure! Please only use this if mounting the secret as a file is impossible
-    :param scopes: List of scopes to request. This is only applicable to the client credentials flow
-    :param auth_mode: The OAuth mode to use. Defaults to pkce flow
-    :param ca_cert_file_path: [optional] str Root Cert to be loaded and used to verify admin
-    :param http_proxy_url: [optional] HTTP Proxy to be used for OAuth requests
+    Args:
+        endpoint: DNS for Flyte backend
+        insecure: Whether or not to use SSL
+        insecure_skip_verify: Whether to skip SSL certificate verification
+        console_endpoint: endpoint for console if different from Flyte backend
+        command: This command is executed to return a token using an external process
+        proxy_command: This command is executed to return a token for proxy authorization using an external process
+        client_id: This is the public identifier for the app which handles authorization for a Flyte deployment.
+            More details here: https://www.oauth.com/oauth2-servers/client-registration/client-id-secret/.
+        client_credentials_secret: Used for service auth, which is automatically called during pyflyte. This will
+            allow the Flyte engine to read the password directly from the environment variable. Note that this is
+            less secure! Please only use this if mounting the secret as a file is impossible
+        scopes: List of scopes to request. This is only applicable to the client credentials flow
+        auth_mode: The OAuth mode to use. Defaults to pkce flow
+        ca_cert_file_path: [optional] str Root Cert to be loaded and used to verify admin
+        http_proxy_url: [optional] HTTP Proxy to be used for OAuth requests
+        disable_keyring: If True, disables storing/retrieving/deleting tokens from the system keyring
     """
 
     endpoint: str | None = None
@@ -56,13 +58,15 @@ class PlatformConfig(object):
     audience: typing.Optional[str] = None
     rpc_retries: int = 3
     http_proxy_url: typing.Optional[str] = None
+    disable_keyring: bool = False
 
     @classmethod
     def auto(cls, config_file: typing.Optional[typing.Union[str, ConfigFile]] = None) -> "PlatformConfig":
         """
         Reads from a config file, and overrides from Environment variables. Refer to ConfigEntry for details
-        :param config_file:
-        :return:
+
+        Args:
+            config_file:
         """
 
         config_file = get_config_file(config_file)
@@ -105,6 +109,7 @@ class PlatformConfig(object):
         kwargs = set_if_exists(kwargs, "console_endpoint", _internal.Platform.CONSOLE_ENDPOINT.read(config_file))
 
         kwargs = set_if_exists(kwargs, "http_proxy_url", _internal.Platform.HTTP_PROXY_URL.read(config_file))
+        kwargs = set_if_exists(kwargs, "disable_keyring", _internal.Platform.DISABLE_KEYRING.read(config_file))
         return PlatformConfig(**kwargs)
 
     def replace(self, **kwargs: typing.Any) -> "PlatformConfig":
@@ -129,8 +134,9 @@ class TaskConfig(object):
     def auto(cls, config_file: typing.Optional[typing.Union[str, ConfigFile]] = None) -> "TaskConfig":
         """
         Reads from a config file, and overrides from Environment variables. Refer to ConfigEntry for details
-        :param config_file:
-        :return:
+
+        Args:
+            config_file:
         """
         config_file = get_config_file(config_file)
         kwargs: typing.Dict[str, typing.Any] = {}
@@ -148,18 +154,45 @@ class ImageConfig(object):
     """
 
     builder: str | None = None
+    image_refs: typing.Dict[str, str] = field(default_factory=dict)
+    registry: str | None = None
 
     @classmethod
     def auto(cls, config_file: typing.Optional[typing.Union[str, ConfigFile]] = None) -> "ImageConfig":
         """
         Reads from a config file, and overrides from Environment variables. Refer to ConfigEntry for details
-        :param config_file:
-        :return:
+
+        Args:
+            config_file:
         """
         config_file = get_config_file(config_file)
         kwargs: typing.Dict[str, typing.Any] = {}
         kwargs = set_if_exists(kwargs, "builder", _internal.Image.BUILDER.read(config_file))
+        kwargs = set_if_exists(kwargs, "image_refs", _internal.Image.IMAGE_REFS.read(config_file))
+        kwargs = set_if_exists(kwargs, "registry", _internal.Image.REGISTRY.read(config_file))
         return ImageConfig(**kwargs)
+
+
+@rich.repr.auto
+@dataclass(init=True, repr=True, eq=True, frozen=True)
+class LocalConfig(object):
+    """Configuration for local execution settings."""
+
+    persistence: bool = False
+    # Tracked runs: mirror a locally-orchestrated run onto the control plane via
+    # TrackedRunService. The `local.` section name is kept (these configure local
+    # execution, and renaming it would break existing config files).
+    tracked: bool = False
+    tracked_strict: bool = False
+
+    @classmethod
+    def auto(cls, config_file: typing.Optional[typing.Union[str, ConfigFile]] = None) -> "LocalConfig":
+        config_file = get_config_file(config_file)
+        kwargs: typing.Dict[str, typing.Any] = {}
+        kwargs = set_if_exists(kwargs, "persistence", _internal.Local.PERSISTENCE.read(config_file))
+        kwargs = set_if_exists(kwargs, "tracked", _internal.Local.TRACKED.read(config_file))
+        kwargs = set_if_exists(kwargs, "tracked_strict", _internal.Local.TRACKED_STRICT.read(config_file))
+        return LocalConfig(**kwargs)
 
 
 @rich.repr.auto
@@ -177,6 +210,7 @@ class Config(object):
     platform: PlatformConfig = field(default=PlatformConfig())
     task: TaskConfig = field(default=TaskConfig())
     image: ImageConfig = field(default=ImageConfig())
+    local: LocalConfig = field(default=LocalConfig())
     source: pathlib.Path | None = None
 
     def with_params(
@@ -189,18 +223,23 @@ class Config(object):
             platform=platform or self.platform,
             task=task or self.task,
             image=image or self.image,
+            local=self.local,
+            source=self.source,
         )
 
     @classmethod
-    def auto(cls, config_file: typing.Union[str, ConfigFile, None] = None) -> "Config":
+    def auto(cls, config_file: typing.Union[str, pathlib.Path, ConfigFile, None] = None) -> "Config":
         """
         Automatically constructs the Config Object. The order of precedence is as follows
           1. first try to find any env vars that match the config vars specified in the FLYTE_CONFIG format.
           2. If not found in environment then values ar read from the config file
           3. If not found in the file, then the default values are used.
 
-        :param config_file: file path to read the config from, if not specified default locations are searched
-        :return: Config
+        Args:
+            config_file: file path to read the config from, if not specified default locations are searched
+
+        Returns:
+            Config
         """
         config_file = get_config_file(config_file)
         if config_file is None:
@@ -210,13 +249,14 @@ class Config(object):
             platform=PlatformConfig.auto(config_file),
             task=TaskConfig.auto(config_file),
             image=ImageConfig.auto(config_file),
+            local=LocalConfig.auto(config_file),
             source=config_file.path,
         )
 
 
 def set_if_exists(d: dict, k: str, val: typing.Any) -> dict:
     """
-    Given a dict ``d`` sets the key ``k`` with value of config ``v``, if the config value ``v`` is set
+    Given a dict `d` sets the key `k` with value of config `v`, if the config value `v` is set
     and return the updated dictionary.
     """
     exists = isinstance(val, bool) or bool(val is not None and val)
@@ -225,20 +265,25 @@ def set_if_exists(d: dict, k: str, val: typing.Any) -> dict:
     return d
 
 
-def auto(config_file: typing.Union[str, ConfigFile, None] = None) -> Config:
+def auto(config_file: typing.Union[str, pathlib.Path, ConfigFile, None] = None) -> Config:
     """
     Automatically constructs the Config Object. The order of precedence is as follows
       1. If specified, read the config from the provided file path.
       2. If not specified, the config file is searched in the default locations.
             a. ./config.yaml if it exists  (current working directory)
-            b. `UCTL_CONFIG` environment variable
-            c. `FLYTECTL_CONFIG` environment variable
-            d. ~/.union/config.yaml if it exists
-            e. ~/.flyte/config.yaml if it exists
+            b. ./.flyte/config.yaml if it exists (current working directory)
+            c. <git_root>/.flyte/config.yaml if it exists
+            d. `UCTL_CONFIG` environment variable
+            e. `FLYTECTL_CONFIG` environment variable
+            f. ~/.union/config.yaml if it exists
+            g. ~/.flyte/config.yaml if it exists
     3. If any value is not found in the config file, the default value is used.
     4. For any value there are environment variables that match the config variable names, those will override
 
-    :param config_file: file path to read the config from, if not specified default locations are searched
-    :return: Config
+    Args:
+        config_file: file path to read the config from, if not specified default locations are searched
+
+    Returns:
+        Config
     """
     return Config.auto(config_file)

@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+import typing
+from dataclasses import dataclass
+
+import flyte._deployer as deployer
+from flyte import Image
+from flyte._initialize import ensure_client
+from flyte._logging import logger
+from flyte._status import status
+from flyte.models import SerializationContext
+
+from ._app_environment import AppEnvironment
+from ._parameter import Parameter
+
+if typing.TYPE_CHECKING:
+    from flyte._deployer import DeployedEnvironment
+    from flyte.remote import App
+
+FILES_TAR_FILE_NAME = "code_bundle.tgz"
+
+
+@dataclass
+class DeployedAppEnvironment:
+    env: AppEnvironment
+    deployed_app: "App"
+
+    def get_name(self) -> str:
+        """
+        Returns the name of the deployed environment.
+        """
+        return self.env.name
+
+    def env_repr(self) -> typing.List[typing.Tuple[str, ...]]:
+        return [
+            ("environment", self.env.name),
+            ("image", self.env.image.uri if isinstance(self.env.image, Image) else self.env.image or ""),
+        ]
+
+    def table_repr(self) -> typing.List[typing.List[typing.Tuple[str, ...]]]:
+        from flyteidl2.app import app_definition_pb2
+
+        return [
+            [
+                ("type", "App"),
+                ("name", self.deployed_app.name),
+                ("revision", str(self.deployed_app.revision)),
+                (
+                    "desired state",
+                    app_definition_pb2.Spec.DesiredState.Name(self.deployed_app.desired_state),
+                ),
+                (
+                    "current state",
+                    app_definition_pb2.Status.DeploymentStatus.Name(self.deployed_app.deployment_status),
+                ),
+                (
+                    "public_url",
+                    f"[link={self.deployed_app.endpoint}]{self.deployed_app.endpoint}[/link]",
+                ),
+                (
+                    "console_url",
+                    f"[link={self.deployed_app.url}]{self.deployed_app.url}[/link]",
+                ),
+            ],
+        ]
+
+    def summary_repr(self) -> str:
+        return f"Deployed App[{self.deployed_app.name}] in environment {self.env.name}"
+
+
+async def _deploy_app(
+    app: AppEnvironment,
+    serialization_context: SerializationContext,
+    parameter_overrides: list[Parameter] | None = None,
+    dryrun: bool = False,
+) -> "App":
+    """
+    Deploy the given app.
+    """
+    import flyte.errors
+    from flyte.app._runtime import translate_app_env_to_idl
+    from flyte.remote import App
+
+    if serialization_context.code_bundle and serialization_context.code_bundle.pkl:
+        if app.include:
+            raise ValueError(
+                "AppEnvironment.include is not supported with pkl (interactive) bundles. "
+                "Use @app_env.server to package code into the pkl, or run/deploy from a file."
+            )
+        assert app._server is not None, (
+            "Server function is required for pkl code bundles, use the app_env.server() decorator to define the "
+            "server function."
+        )
+
+    image_uri_for_log = app.image.uri if isinstance(app.image, Image) else app.image
+    try:
+        app_idl = await translate_app_env_to_idl.aio(
+            app, serialization_context, parameter_overrides=parameter_overrides
+        )
+
+        # When we have an image cache (e.g. from build_images in serve), use the built image
+        # so deploy uses the correct registry (e.g. ECR) instead of the env's default (e.g. ghcr.io).
+        if (
+            serialization_context.image_cache
+            and app.name in serialization_context.image_cache.image_lookup
+            and app_idl.spec.HasField("container")
+        ):
+            app_idl.spec.container.image = serialization_context.image_cache.image_lookup[app.name]
+
+        if dryrun:
+            # Dryrun short-circuits before the server call. Wrap the translated IDL in the same
+            # App facade a real deploy returns -- casting the bare proto leaks it to callers like
+            # DeployedAppEnvironment.table_repr, which read App properties (.name, .revision,
+            # .endpoint, ...) the proto does not have and blow up with `AttributeError: name`.
+            return App(app_idl)
+        ensure_client()
+        resolved_image = app_idl.spec.container.image if app_idl.spec.HasField("container") else image_uri_for_log
+        msg = f"Deploying app {app.name}, with image {resolved_image} version {serialization_context.version}"
+        if app_idl.spec.HasField("container") and app_idl.spec.container.args:
+            msg += f" with args {app_idl.spec.container.args}"
+        status.step(msg)
+
+        return await App.create.aio(app_idl)
+    except Exception as exc:
+        try:
+            resolved_image = app_idl.spec.container.image if app_idl.spec.HasField("container") else image_uri_for_log
+        except NameError:
+            resolved_image = image_uri_for_log
+        logger.error(f"Failed to deploy app {app.name} with image {resolved_image}: {exc}")
+        raise flyte.errors.DeploymentError(
+            f"Failed to deploy app {app.name} with image {resolved_image}, Error: {exc!s}"
+        ) from exc
+
+
+async def _deploy_app_env(context: deployer.DeploymentContext) -> DeployedEnvironment:
+    if not isinstance(context.environment, AppEnvironment):
+        raise TypeError(f"Expected AppEnvironment, got {type(context.environment)}")
+
+    app_env = context.environment
+    deployed_app = await _deploy_app(app_env, context.serialization_context, dryrun=context.dryrun)
+
+    return DeployedAppEnvironment(env=app_env, deployed_app=deployed_app)
