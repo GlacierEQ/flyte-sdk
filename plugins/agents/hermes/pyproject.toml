@@ -74,4 +74,4 @@ override-dependencies = [
 [tool.uv.sources]
 flyte = { path = "../../..", editable = true }
 flyteplugins-agents-core = { path = "../core", editable = true }
-hermes-agent = { git = "https://github.com/NousResearch/hermes-agent", tag = "v0.23.4" }
+hermes-agent = { git = "https://github.com/NousResearch/hermes-agent", tag = "v2026.9.24" }
